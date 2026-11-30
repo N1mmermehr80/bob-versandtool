@@ -10,18 +10,20 @@ Holt offene Aufträge direkt aus Speed4Trade CONNECT (oder liest den S4T-Versand
 2. **Prüfen:** Farbe der Zeile beachten (siehe unten). Per Doppelklick lassen sich Adresse, Paketanzahl und Gewicht ändern.
 3. **Auswählen:** Kästchen in der ersten Spalte anklicken (oder Leertaste), das Kästchen im Spaltenkopf wählt alle angezeigten aus bzw. ab. Alternativ „Alle auswählen“. Fehlerhafte und zu prüfende Aufträge werden dabei nicht automatisch erfasst. Versendete Aufträge zeigen einen grünen Haken.
    - **Sortieren:** Klick auf eine Spaltenüberschrift sortiert aufsteigend (▲), erneuter Klick absteigend (▼), ein dritter stellt die ursprüngliche Reihenfolge wieder her. Leere Werte stehen immer unten.
-   - **Einzeln senden:** „▸ Senden“ in der Zeile oder „Diesen Auftrag senden“ im Detailbereich sendet genau diesen Auftrag (mit derselben Sicherheitsabfrage).
-4. **🚚 Senden:** Ausgewählte Aufträge an Sendcloud senden. Die Sendungen werden bei DHL angemeldet, die Labels liegen danach zum Drucken im Sendcloud-Panel.
-5. **🖨 Labels drucken:** Die Label-PDFs werden beim Senden automatisch ins Programm geladen. Hier lassen sie sich gesammelt drucken:
+   - **Einzeln senden:** „Senden ›“ in der Zeile (grau, in der markierten Zeile gelb) oder „Diesen Auftrag senden“ im Detailbereich sendet genau diesen Auftrag (mit derselben Sicherheitsabfrage).
+4. **Senden** (Strg+Enter): Der Knopf zeigt die Anzahl („12 Aufträge senden“). Ausgewählte Aufträge an Sendcloud senden. Die Sendungen werden bei DHL angemeldet, die Labels liegen danach zum Drucken im Sendcloud-Panel.
+5. **Labels drucken** (Strg+P): Die Label-PDFs werden beim Senden automatisch ins Programm geladen. Hier lassen sie sich gesammelt drucken:
    - **Drucken…** öffnet den Windows-Druckdialog (Drucker, Eigenschaften, Exemplare) und druckt direkt, ohne PDF-Programm. Der gewählte Drucker wird je Format (A6/A4) gemerkt und beim nächsten Mal vorausgewählt. In den Einstellungen (Allgemein → Drucken) lassen sich **Etikettendrucker (A6)** und **Bürodrucker (A4, Pickliste)** fest auswählen; mit „Ohne Druckdialog direkt drucken“ (wird bei der Auswahl eines Druckers automatisch gesetzt) geht der Druck sofort an diese Drucker. Retourenlabels fragen weiterhin.
    - **Als PDF öffnen** zeigt das Sammel-PDF wie bisher im PDF-Programm.
    - Bricht man den Druckdialog ab, bleiben die Labels als ungedruckt markiert.
+   - Der Dialog zeigt vorher, auf welchen Drucker Labels und Pickliste gehen. Eingabetaste = Drucken.
+   - Nach dem Druck fragt eine blaue Leiste nach: **Erledigt** (erst dann verschwinden gedruckte und exportierte Aufträge aus der Liste), **Nochmal drucken…** (dasselbe PDF, mit Druckerauswahl, z. B. nach Papierstau) oder **Nicht gedruckt** (wieder als ungedruckt markieren). Auch „Als PDF öffnen“ fragt so nach.
    - Auswahl: alle ungedruckten, nur angehakte oder die markierte Zeile
    - Reihenfolge im Sammel-PDF: so, wie die Aufträge vor dem Senden angehakt wurden (auch über mehrere Sendevorgänge). Aufträge ohne Häkchen-Reihenfolge, z. B. von Kollegen gesendet, kommen danach in Listenreihenfolge.
    - Format: A6 für den Etikettendrucker oder A4 für den Bürodrucker (mehrere Labels pro Seite)
-   - **Pickliste** (Haken im Druckdialog, wird gemerkt): nach dem Labeldruck kommt eine A4-Liste auf den Bürodrucker – alle Artikel zusammengefasst nach Artikelnummer (Gesamtmenge, Bezeichnung, Aufträge, Abhakkästchen) zum Holen aus dem Lager. **Nur Pickliste…** druckt sie ohne Labels (z. B. erneut). Die PDFs liegen im Ordner `sammeldruck`.
+   - **Pickliste** (Haken im Druckdialog, wird gemerkt): nach dem Labeldruck kommt eine A4-Liste auf den Bürodrucker – alle Artikel zusammengefasst nach Artikelnummer (Gesamtmenge – über 1 schwarz hinterlegt –, Bezeichnung, Aufträge, Abhakkästchen) zum Holen aus dem Lager. **Nur Pickliste** druckt sie ohne Labels (z. B. erneut). Die PDFs liegen im Ordner `sammeldruck`.
    - Sendcloud liefert DHL-Labels in einem Sonderformat (~69 × 140 mm). Das Tool setzt sie automatisch formatfüllend auf echtes A6 (105 × 148 mm).
-6. **💾 Exportieren:** Sendungsnummern als CSV (`Auftragsnummer;Sendungsnummer`) speichern.
+6. **Exportieren** (Strg+E): Sendungsnummern als CSV (`Auftragsnummer;Sendungsnummer`) speichern.
 
 **Sendung erfassen…:** Legt eine Sendung ohne Auftrag aus Speed4Trade oder CSV von Hand an (z. B. Nachlieferung, Ersatzteil an eine Werkstatt): Referenz (vorbelegt mit `M-Datum-Uhrzeit`, frei änderbar), Empfänger, Inhalt, Warenwert, Pakete und Gewicht. Danach läuft sie wie jeder andere Auftrag: Senden, Drucken, Export. Eine Rückmeldung an Speed4Trade gibt es dafür nicht.
 
@@ -36,8 +38,10 @@ Holt offene Aufträge direkt aus Speed4Trade CONNECT (oder liest den S4T-Versand
 **🗑 Löschen** (oder Entf-Taste): Entfernt die angehakten Aufträge aus der Liste, ohne Häkchen die markierte Zeile. Das Label wird dabei **nicht** in Sendcloud storniert. Lädst du später eine Exportdatei, die gelöschte Aufträge enthält, fragt das Tool, ob sie wieder angezeigt werden sollen.
 
 **🔍 Schnellsuche** (Strg+F): Sucht beim Tippen in Auftragsnummer, Name, Firma, Adresse, PLZ, Ort, E-Mail, Artikel und Sendungsnummer. Mehrere Wörter werden UND-verknüpft, z. B. „mazda frunk“. Mit Enter oder Pfeil runter springst du in die Liste, Esc leert die Suche.
-- **Filter-Reiter** neben der Suche, jeweils mit Live-Zähler: Alle, Offen, Prüfen, Fehler, Ausgewählt, Versendet, Ungedruckt, Nicht exportiert. Der aktive Reiter ist gelb unterstrichen.
+- **Filter-Reiter** neben der Suche, jeweils mit Live-Zähler: Alle, Offen, Prüfen, Fehler, Ausgewählt, Rechnung, Versendet, Ungedruckt, Nicht exportiert. **Rechnung** zeigt Aufträge, an denen in Speed4Trade eine Rechnung hängt (Register „Dokumente“ am Auftrag; abgefragt bei jedem S4T-Abgleich über `fetchOrderDocuments`, ohne die PDFs zu laden). Die Rechnungsnummer steht in den Hinweisen und ist durchsuchbar. Der aktive Reiter ist gelb unterstrichen.
 - **„Alle auswählen“** gilt bei aktiver Suche oder aktivem Filter nur für die angezeigten Aufträge.
+
+**Tastatur:** Strg+F Suche, Leertaste Haken setzen, Entf löschen, Strg+Enter senden, Strg+P drucken, Strg+E exportieren; alle Knöpfe per Tab erreichbar (Enter/Leertaste löst aus).
 
 **Rechtsklick auf eine Zeile:** Bearbeiten, manuell versendet, Label öffnen, als „nicht gedruckt“ markieren, löschen.
 

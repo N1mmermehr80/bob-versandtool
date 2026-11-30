@@ -74,11 +74,11 @@ messagebox.showwarning = _merkend("Warnung", messagebox.showwarning)
 threading.excepthook = lambda a: merke(f"Fehler im Hintergrund: {a.exc_value!r}",
                                        "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 DONE_STATES = ("Label erstellt", "bereits vorhanden", "manuell versendet", "teilweise")
-FILTERS = ["Alle", "Offen", "Bitte prüfen", "Nicht sendbar / Fehler", "Ausgewählt", "Versendet",
+FILTERS = ["Alle", "Offen", "Bitte prüfen", "Nicht sendbar / Fehler", "Ausgewählt", "Rechnung liegt vor", "Versendet",
            "Label ungedruckt", "Nicht exportiert"]
 FILTER_TABS = {"Alle": "Alle", "Offen": "Offen", "Bitte prüfen": "Prüfen", "Nicht sendbar / Fehler": "Fehler",
-               "Ausgewählt": "Ausgewählt", "Versendet": "Versendet", "Label ungedruckt": "Ungedruckt",
-               "Nicht exportiert": "Nicht exportiert"}
+               "Ausgewählt": "Ausgewählt", "Rechnung liegt vor": "Rechnung", "Versendet": "Versendet",
+               "Label ungedruckt": "Ungedruckt", "Nicht exportiert": "Nicht exportiert"}
 API_BASE = "https://panel.sendcloud.sc/api/v3"
 
 DEFAULTS = {
@@ -347,6 +347,7 @@ class Order:
         self.ebay = ""               # eBay-Bestellnummer
         self.s4t_reported = ""       # Zeitpunkt der Versandmeldung an Speed4Trade
         self.s4t_error = ""
+        self.docs = []               # Dokumente am Auftrag in Speed4Trade: [{"type", "name", "number"}]
 
     def to_dict(self):
         return dict(self.__dict__)
@@ -363,6 +364,11 @@ class Order:
             o.error = o.error or "Senden wurde unterbrochen – bitte in Sendcloud prüfen"
             o.locked_by = o.locked_at = ""
         return o
+
+    @property
+    def invoices(self):
+        """Rechnungen, die in Speed4Trade am Auftrag liegen."""
+        return [d for d in self.docs if d.get("type") == "invoice"]
 
     @property
     def busy_elsewhere(self):
@@ -1459,6 +1465,39 @@ class S4T:
                 return found_all
             page += 1
 
+    def documents(self, order_ids):
+        """Dokumente am Auftrag (fetchOrderDocuments, ohne PDF-Inhalt): {order_id: [{"type", "name", "number"}]}.
+        Aufträge ohne Dokument fehlen im Ergebnis."""
+        out = {}
+        ids = [int(i) for i in order_ids if str(i).strip().isdigit()]
+        mandator = int(self.cfg["s4t_mandator"] or 1)
+        for k in range(0, len(ids), 50):
+            values = "".join(f"<filter_value>{i}</filter_value>" for i in ids[k:k + 50])
+            resp = self._call("fetchOrderDocuments", '<request method="fetchOrderDocuments" version="1.0.0"><filter>'
+                              f'<mandator_id filter_method="=" filter_value="{mandator}"/>'
+                              f'<order_ids filter_method="IN"><filter_values>{values}</filter_values></order_ids>'
+                              '</filter></request>')
+            for o in resp.findall("order"):
+                docs = [{"type": (d.findtext("document_type") or "").strip(),
+                         "name": (d.findtext("document_name") or "").strip(),
+                         "number": (d.findtext("external_document_number") or "").strip()}
+                        for d in o.findall("documents/document")]
+                out.setdefault((o.findtext("order_id") or "").strip(), []).extend(docs)
+        return out
+
+    def fetch_with_documents(self, default_weight):
+        """Offene Aufträge abholen und ihre Dokumente dazulesen. Rückgabe: (Aufträge, Dokumente je Auftragsnummer
+        oder None, Fehlertext). Ein Fehler beim Dokumentabruf (z. B. ältere CONNECT-Version) stoppt den Abruf nicht."""
+        orders = self.fetch_orders(default_weight)
+        try:
+            by_id = self.documents([o.s4t_id for o in orders])
+        except Exception as e:
+            return orders, None, str(e)
+        docs = {o.ref: by_id.get(o.s4t_id, []) for o in orders}
+        for o in orders:
+            o.docs = docs[o.ref]
+        return orders, docs, ""
+
     def order(self, order_id):
         resp = self._call("fetchOrders", '<request method="fetchOrders" version="1.0.0"><filter>'
                                          f'<order_ids filter_method="IN"><filter_values><filter_value>{int(order_id)}'
@@ -1600,6 +1639,9 @@ class _PRINTDLGW(ctypes.Structure):
                 ("lpfnSetupHook", ctypes.c_void_p), ("lpPrintTemplateName", ctypes.c_void_p),
                 ("lpSetupTemplateName", ctypes.c_void_p), ("hPrintTemplate", ctypes.c_void_p),
                 ("hSetupTemplate", ctypes.c_void_p)]
+
+
+PRINTER_DEFAULT = "Windows-Standarddrucker"  # Anzeige für „kein fester Drucker“ (gespeichert als leer)
 
 
 def list_printers():
@@ -1905,7 +1947,12 @@ def pick_list_pdf(orders, stamp, user=""):
         if y > H - M - 40:  # neue Seite: Kopfzeile wiederholen
             header(cols1)
         box(cx[0], y)
-        text(cx[1], y, f"{a['qty']:g}", 10, True)
+        qty = f"{a['qty']:g}"
+        if a["qty"] > 1:  # Mengen über 1 invertiert, damit sie beim Greifen nicht übersehen werden
+            ops.append(f"0 g {cx[1] - 3:.1f} {y - 4:.1f} {_tw(qty, 11, True) + 6:.1f} 15 re f")
+            ops.append(f"BT 1 g /F2 11 Tf {cx[1]:.1f} {y:.1f} Td {_pdf_str(qty)} Tj ET 0 g")
+        else:
+            text(cx[1], y, qty, 10, True)
         text(cx[2], y, _fit(a["sku"] or "–", cx[3] - cx[2] - 6, 10, True), 10, True)
         text(cx[3], y, _fit(a["name"], cx[4] - cx[3] - 6, 9), 9)
         refs = ", ".join(a["refs"])
@@ -3101,6 +3148,8 @@ class App(tk.Tk):
         self.completed = {}          # Auftragsnummer -> Zeitpunkt, erledigt und automatisch entfernt
         self.q = queue.Queue()
         self.busy = False
+        self._hold = set()           # gedruckt, aber noch nicht bestätigt: nicht automatisch entfernen
+        self._last_print = None      # (Aufträge, PDF, Format, Zeitstempel) des letzten Sammeldrucks
         self._synced = {}            # gemeinsamer Ordner: zuletzt abgeglichener Stand je Auftrag
         self._sig = None
         self._sync_running = False
@@ -3158,13 +3207,25 @@ class App(tk.Tk):
         bar.bind("<Configure>", lambda e: self.after_idle(fit_bar))
         FlatButton(bar, "Einstellungen", self.settings, "bar").pack(side="right")
         tk.Frame(bar, bg=C["steel_line"], width=1).pack(side="right", fill="y", padx=10, pady=4)
-        self.btn_send = FlatButton(bar, "Ausgewählte senden", self.send_selected, "primary")
-        self.btn_send.pack(side="right", padx=(8, 0))
+        # rechts in Arbeitsreihenfolge: Senden → Drucken → Exportieren (pack von rechts, daher umgekehrt)
         self.btn_export = FlatButton(bar, "Exportieren…", self.export, "bar")
-        self.btn_export.pack(side="right", padx=(6, 0))
+        self.btn_export.pack(side="right")
         self.btn_print = FlatButton(bar, "Labels drucken…", self.print_labels, "bar")
-        self.btn_print.pack(side="right")
-        FlatButton(bar, "Sendungsverfolgung", self.tracking, "bar").pack(side="right", padx=(0, 6))
+        self.btn_print.pack(side="right", padx=(0, 6))
+        self.btn_send = FlatButton(bar, "Ausgewählte senden", self.send_selected, "primary")
+        self.btn_send.pack(side="right", padx=(0, 6))
+        tk.Frame(bar, bg=C["steel_line"], width=1).pack(side="right", fill="y", padx=10, pady=4)
+        FlatButton(bar, "Sendungsverfolgung", self.tracking, "bar").pack(side="right")
+
+        # Tastenkürzel im Hauptfenster (Dialoge haben eigene)
+        self.bind("<Control-Return>", lambda e: self.send_selected())
+        for k in "pP":  # auch bei Feststelltaste
+            self.bind(f"<Control-{k}>", lambda e: self.print_labels())
+        for k in "eE":
+            self.bind(f"<Control-{k}>", lambda e: self.busy or self.export())
+        Tooltip(self.btn_send, "Angehakte Aufträge senden (Strg+Enter)")
+        Tooltip(self.btn_print, "Labels gesammelt drucken, optional mit Pickliste (Strg+P)")
+        Tooltip(self.btn_export, "Neue Sendungsnummern als CSV exportieren (Strg+E)")
 
         # ── Update-Hinweis (nur sichtbar, wenn eine neue Version bereitsteht)
         self.update_bar = tk.Frame(self, bg=C["signal"], padx=14, pady=7)
@@ -3179,6 +3240,21 @@ class App(tk.Tk):
         self.update_btn.pack(side="right", padx=(0, 6))
         self.update_btn.bind("<Button-1>", lambda e: self.do_update())
         self._update_anchor = bar
+
+        # ── Rückfrage nach dem Sammeldruck: erst nach „Erledigt“ verschwinden die Aufträge aus der Liste
+        self.print_bar = tk.Frame(self, bg=C["blue_bg"], padx=14, pady=7)
+        self.print_text = tk.Label(self.print_bar, text="", bg=C["blue_bg"], fg=C["ink"], font=F["body_b"])
+        self.print_text.pack(side="left")
+        for text, cmd, primary in (("Nicht gedruckt", self._print_not_done, False),
+                                   ("Nochmal drucken…", self._print_again, False),
+                                   ("Erledigt", self._print_confirm, True)):
+            lbl = tk.Label(self.print_bar, text=text, font=F["button"] if primary else F["body"], cursor="hand2",
+                           bg=C["steel"] if primary else C["blue_bg"], fg=C["on_steel"] if primary else C["blue_ink"],
+                           padx=14 if primary else 10, pady=4, takefocus=1, highlightthickness=2,
+                           highlightbackground=C["steel"] if primary else C["blue_bg"], highlightcolor=C["focus"])
+            lbl.pack(side="right", padx=(6, 0))
+            for ev in ("<Button-1>", "<Return>", "<space>"):
+                lbl.bind(ev, lambda e, c=cmd: c())
 
         # ── Suche + Filter-Reiter mit Zählern
         sbar = tk.Frame(self, bg=C["hall"], padx=14, pady=10)
@@ -3203,7 +3279,7 @@ class App(tk.Tk):
         self.filter = tk.StringVar(value=FILTERS[0])
         self.tabs = FilterTabs(sbar, self.filter, lambda: self.refresh())
         sbar.columnconfigure(2, weight=1)
-        self.count_label = tk.Label(sbar, text="", bg=C["hall"], fg=C["amber_ink"], font=F["small"])
+        self.count_label = tk.Label(sbar, text="", bg=C["hall"], fg=C["muted"], font=F["small"])
         self.count_label.grid(row=0, column=3, sticky="e", padx=(0, 14))
         sel = tk.Frame(sbar, bg=C["hall"])
         sel.grid(row=0, column=4, sticky="e")
@@ -3272,7 +3348,7 @@ class App(tk.Tk):
         for ev in ("<Configure>", "<B1-Motion>", "<ButtonRelease-1>"):
             self.tree.bind(ev, lambda e: self._place_send_buttons_later(), add="+")
         self.tree.bind("<space>", lambda e: self._toggle(self.tree.focus()))
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_details())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: (self._show_details(), self._place_send_buttons_later()))
 
         # ── Detailbereich: ein Panel, Abschnitte durch Haarlinien getrennt
         det = tk.Frame(self, bg=C["paper"], highlightthickness=1, highlightbackground=C["line"])
@@ -3307,7 +3383,7 @@ class App(tk.Tk):
         sb = tk.Frame(self, bg=C["hall"], padx=14, pady=8)
         sb.pack(side="bottom", fill="x", before=frm)  # vor der Tabelle: bleibt auch bei wenig Höhe sichtbar
         sb.columnconfigure(1, weight=1)
-        self.status = tk.StringVar(value="Keine Datei geladen. Mit „Importieren…“ einen S4T-Export laden.")
+        self.status = tk.StringVar(value="Noch keine Aufträge. „Aus S4T abholen“ oder mit „CSV importieren…“ einen S4T-Export laden.")
         self.share_label = tk.Label(sb, text="", bg=C["hall"], fg=C["muted"], font=F["body_b"])
         self.share_label.grid(row=0, column=0, sticky="w", padx=(0, 16))
         tk.Label(sb, textvariable=self.status, bg=C["hall"], fg=C["muted"], font=F["small"],
@@ -3437,6 +3513,8 @@ class App(tk.Tk):
             return False
         if f == "Nicht sendbar / Fehler" and not ((o.validate() and not o.done) or o.status in ("Fehler", "teilweise")):
             return False
+        if f == "Rechnung liegt vor" and not o.invoices:
+            return False
         if f == "Label ungedruckt" and not (o.labels and not o.printed):
             return False
         if f == "Nicht exportiert" and not (o.tracking and not o.exported):
@@ -3445,6 +3523,7 @@ class App(tk.Tk):
         if words:
             hay = " ".join([o.ref, o.name, o.company, o.street, o.house, o.addr2, o.zip, o.city, o.country,
                             o.email, o.phone, o.status, o.tracking, o.note] +
+                           [f'{d.get("name", "")} {d.get("number", "")}' for d in o.docs] +
                            [f'{i["sku"]} {i["name"]} {i["ean"]}' for i in o.items]).lower()
             return all(w in hay for w in words)
         return True
@@ -3540,9 +3619,11 @@ class App(tk.Tk):
             self._place_send_buttons_later()
 
     def _update_status(self, extra=""):
+        sel = sum(o.selected for o in self.orders)
+        self.btn_send.configure(text=f"{sel} Aufträge senden" if sel > 1 else "1 Auftrag senden" if sel
+                                else "Ausgewählte senden")
         if not self.orders:
             return
-        sel = sum(o.selected for o in self.orders)
         done = sum(o.done for o in self.orders)
         bad = sum(bool(o.validate()) for o in self.orders if not o.done)
         unprinted = sum(bool(o.labels) and not o.printed for o in self.orders)
@@ -3576,8 +3657,10 @@ class App(tk.Tk):
                 spots.append((iid, box))
         while len(self._send_btns) < len(spots):
             self._send_btns.append(RowButton(self.tree, self._send_row))
+        focus = self.tree.focus()
         for b, (iid, (x, y, w, h)) in zip(self._send_btns, spots):
             b.iid = iid
+            b.set_active(iid == focus)
             b.place(x=x + 7, y=y + 4, width=w - 14, height=h - 8)
         for b in self._send_btns[len(spots):]:
             b.place_forget()
@@ -3721,6 +3804,8 @@ class App(tk.Tk):
             hints.append(("✖  Speed4Trade: " + o.s4t_error + " – per Rechtsklick erneut melden", "err"))
         if o.local_msg:
             hints.append(("⚠  " + o.local_msg, "warn"))
+        for d in o.invoices:
+            hints.append((f"✓  Rechnung liegt in Speed4Trade vor: {d['number'] or d['name']}", "info"))
         if o.needs_review:
             hints.append(("⚠  Gewicht nur geschätzt – Pakete/Gewicht per Doppelklick prüfen. "
                           "Wird von „Alle auswählen“ nicht erfasst.", "warn"))
@@ -3771,8 +3856,8 @@ class App(tk.Tk):
         def run():
             try:
                 s4t = S4T(self.cfg)
-                orders = s4t.fetch_orders(_num(self.cfg["default_weight_kg"]) or 2.01)
-                self.q.put(("s4t", (orders, s4t.pickups)))
+                orders, docs, doc_err = s4t.fetch_with_documents(_num(self.cfg["default_weight_kg"]) or 2.01)
+                self.q.put(("s4t", (orders, s4t.pickups, docs, doc_err)))
             except Exception as e:
                 self.q.put(("s4t", e))
         threading.Thread(target=run, daemon=True).start()
@@ -3787,8 +3872,9 @@ class App(tk.Tk):
             self._update_status("Abholen aus Speed4Trade fehlgeschlagen.")
             messagebox.showerror(APP_NAME, f"Abholen aus Speed4Trade fehlgeschlagen:\n\n{result}")
             return
-        result, pickups = result
+        result, pickups, docs, doc_err = result
         removed = self._prune_s4t({o.ref for o in result}, pickups)
+        self._apply_docs(docs, doc_err)
         if not result:
             self._update_status("Speed4Trade: keine neuen Aufträge."
                                 + (f" {removed} Aufträge entfernt." if removed else ""))
@@ -3808,8 +3894,8 @@ class App(tk.Tk):
             def run():
                 try:
                     s4t = S4T(self.cfg)
-                    orders = s4t.fetch_orders(_num(self.cfg["default_weight_kg"]) or 2.01)
-                    self.q.put(("s4t_auto", (orders, s4t.pickups)))
+                    orders, docs, doc_err = s4t.fetch_with_documents(_num(self.cfg["default_weight_kg"]) or 2.01)
+                    self.q.put(("s4t_auto", (orders, s4t.pickups, docs, doc_err)))
                 except Exception as e:
                     self.q.put(("s4t_auto", e))
             threading.Thread(target=run, daemon=True).start()
@@ -3823,11 +3909,30 @@ class App(tk.Tk):
             return
         if self.busy:
             return  # während Senden/Drucken nichts umbauen – nächster Durchlauf in 5 Minuten
-        result, pickups = result
+        result, pickups, docs, doc_err = result
         added = self._add_orders(result, "Speed4Trade", "Speed4Trade-Abgleich", quiet=True)
         removed = self._prune_s4t({o.ref for o in result}, pickups)
+        self._apply_docs(docs, doc_err)
+        n_inv = sum(bool(o.invoices) for o in self.orders if not o.done)
         self._update_status(f"Speed4Trade abgeglichen {when}: {added} neu, {removed} entfernt, "
-                            f"{len(result)} offen.")
+                            f"{len(result)} offen, {n_inv} mit Rechnung."
+                            + (f" Dokumente nicht abrufbar: {doc_err}" if doc_err else ""))
+
+    def _apply_docs(self, docs, error=""):
+        """Dokumentstand aus Speed4Trade in bereits vorhandene Aufträge übernehmen (neue bringen ihn mit)."""
+        if error:
+            merke(f"Speed4Trade-Dokumente nicht abrufbar: {error}")
+        if not docs:
+            return
+        changed = False
+        for o in self.orders:
+            if o.ref in docs and o.docs != docs[o.ref]:
+                o.docs = docs[o.ref]
+                changed = True
+        if changed:
+            self.refresh()
+            self._show_details()
+            self.save_session()
 
     def _prune_s4t(self, open_refs, pickups=()):
         """Aufträge aus Speed4Trade, die dort nicht mehr offen sind (z. B. von Hand versendet oder storniert) oder
@@ -3921,7 +4026,7 @@ class App(tk.Tk):
     def _cleanup_finished(self, refresh=True):
         """Erledigte Aufträge (versendet, Label gedruckt, Sendungsnummer exportiert) sofort aus der Liste nehmen.
         Sie kommen auch bei späteren Importen nicht wieder."""
-        finished = [o for o in self.orders if o.finished]
+        finished = [o for o in self.orders if o.finished and o.ref not in self._hold]
         if not finished:
             return []
         stamp = dt.datetime.now().isoformat(timespec="seconds")
@@ -5061,19 +5166,66 @@ class App(tk.Tk):
                 self.configure(cursor="")
         if action == "pdf":
             os.startfile(target)
+        # Als gedruckt markieren (verhindert doppelten Druck an anderen Plätzen), aber erst nach Bestätigung
+        # aus der Liste nehmen – Papierstau oder nicht gedrucktes PDF fallen sonst nicht mehr auf
         stamp = dt.datetime.now().strftime("%d.%m. %H:%M")
         for o in orders:
             o.printed = stamp
+        self._hold |= {o.ref for o in orders}
+        self._last_print = (orders, target, paper, stamp)
         if getattr(self, "_pick_pending", False):
             self._pick_pending = False
             self.print_pick_list(orders, "print" if printed else "pdf")
         self.refresh()
         self._show_details()
         self.save_session()
-        removed = self._cleanup_finished()
+        n = sum(max(len(o.labels), len(o.parcel_id.split(", ")) if o.parcel_id else 0) for o in orders)
+        self.print_text.configure(text=(f"{n} Labels ({len(orders)} Aufträge) an {printed} gesendet – alle sauber "
+                                        "gedruckt?" if printed else
+                                        f"PDF mit {n} Labels ({len(orders)} Aufträge) geöffnet – gedruckt?"))
+        self.print_bar.pack(fill="x", after=self._update_anchor)
         self._update_status(f"Sammeldruck: {len(orders)} Aufträge, {pages} Seite(n) – "
-                            + (f"an {printed} gesendet." if printed else "PDF geöffnet, bitte drucken (Strg+P).")
-                            + (f" {len(removed)} erledigte Aufträge entfernt." if removed else ""))
+                            + (f"an {printed} gesendet." if printed else "PDF geöffnet, bitte drucken (Strg+P)."))
+
+    def _print_confirm(self):
+        """Druck bestätigt: erledigte Aufträge jetzt aus der Liste nehmen."""
+        self.print_bar.pack_forget()
+        self._hold.clear()
+        removed = self._cleanup_finished()
+        self._update_status(f"{len(removed)} erledigte Aufträge entfernt." if removed else "Druck bestätigt.")
+
+    def _print_not_done(self):
+        """Nichts oder nicht alles gedruckt: Aufträge wieder als ungedruckt markieren."""
+        if not self._last_print:
+            return self.print_bar.pack_forget()
+        orders, _, _, stamp = self._last_print
+        for o in orders:
+            if o.printed == stamp:
+                o.printed = ""
+            self._hold.discard(o.ref)
+        self.print_bar.pack_forget()
+        self.refresh()
+        self._show_details()
+        self.save_session()
+        self._update_status(f"{len(orders)} Aufträge wieder als ungedruckt markiert.")
+
+    def _print_again(self):
+        """Dasselbe Sammeldruck-PDF erneut drucken, mit Druckdialog (z. B. nach Papierstau, anderer Drucker)."""
+        if not self._last_print or self.busy:
+            return
+        orders, target, paper, _ = self._last_print
+        if not os.path.exists(target):
+            return messagebox.showerror(APP_NAME, "Die Druckdatei ist nicht mehr vorhanden.")
+        try:
+            name = print_pdf(open(target, "rb").read(), int(self.wm_frame(), 16), self.cfg[f"printer_{paper.lower()}"],
+                             ask=True, title=os.path.basename(target))
+            self._update_status(f"Sammeldruck erneut an {name} gesendet.")
+        except PrintCancelled:
+            pass
+        except ImportError:
+            os.startfile(target)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Drucken fehlgeschlagen:\n{e}")
 
     def print_pick_list(self, orders, action="print"):
         """Pickliste (A4) zu den Aufträgen drucken bzw. als PDF öffnen. Fehler hier blockieren den Labeldruck nicht."""
@@ -5157,7 +5309,7 @@ SHIPPING_LABELS = {"dhl_de:dhl_paket": "DHL Paket", "dhl_de:weltpaket": "DHL Wel
 # Signalgelb (Bodenmarkierung) als einziger kräftiger Akzent – nur für „Senden“ und den aktiven Filter.
 C = {
     "steel": "#22303C", "steel_hover": "#2F404F", "steel_line": "#3A4B5B", "steel_text": "#D5DEE6",
-    "hall": "#EEF1F4", "paper": "#FFFFFF", "ink": "#18212B", "muted": "#637282", "faint": "#94A1AE",
+    "hall": "#EEF1F4", "paper": "#FFFFFF", "ink": "#18212B", "muted": "#5A6878", "faint": "#94A1AE",
     "line": "#DCE2E8", "line_strong": "#C3CCD5", "hover": "#E2E7EC",
     "signal": "#F5B700", "signal_hover": "#FFC61F", "signal_edge": "#D99F00",
     "amber_bg": "#FFF1CC", "amber_ink": "#8A5300",
@@ -5377,14 +5529,15 @@ def center_over(win, master, size=None):
 
 
 class RowButton(tk.Label):
-    """„Senden“ in einer Tabellenzeile. Signalgelb, damit er auch auf markierten (dunklen) Zeilen sichtbar bleibt."""
+    """„Senden“ in einer Tabellenzeile. Dezent grau, damit „Ausgewählte senden“ die Hauptaktion bleibt;
+    Signalgelb nur in der markierten Zeile (dort auch auf dunklem Grund sichtbar) und beim Überfahren."""
 
     def __init__(self, tree, command):
-        super().__init__(tree, text="Senden  ›", bg=C["signal"], fg=C["on_signal"], font=F["row_button"], cursor="hand2",
-                         bd=0, highlightthickness=1, highlightbackground=C["signal_edge"])
-        self.iid = None
-        self.bind("<Enter>", lambda e: self.configure(bg=C["signal_hover"]))
-        self.bind("<Leave>", lambda e: self.configure(bg=C["signal"]))
+        super().__init__(tree, text="Senden  ›", font=F["row_button"], cursor="hand2", bd=0, highlightthickness=1)
+        self.iid, self.active, self.hover = None, False, False
+        self._paint()
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
         self.bind("<Button-1>", lambda e: self.iid and command(self.iid))
         # Mausrad und Rechtsklick an die Tabelle weiterreichen, als läge der Knopf nicht darüber
         self.bind("<MouseWheel>", lambda e: tree.event_generate("<MouseWheel>", delta=e.delta,
@@ -5392,6 +5545,55 @@ class RowButton(tk.Label):
         self.bind("<Button-3>", lambda e: tree.event_generate("<Button-3>", x=e.x + self.winfo_x(),
                                                               y=e.y + self.winfo_y(), rootx=e.x_root,
                                                               rooty=e.y_root))
+
+    def _set_hover(self, on):
+        self.hover = on
+        self._paint()
+
+    def set_active(self, on):
+        if on != self.active:
+            self.active = on
+            self._paint()
+
+    def _paint(self):
+        if self.active or self.hover:
+            self.configure(bg=C["signal_hover"] if self.hover else C["signal"], fg=C["on_signal"],
+                           highlightbackground=C["signal_edge"])
+        else:
+            self.configure(bg=C["paper"], fg=C["ink"], highlightbackground=C["line_strong"])
+
+
+class Tooltip:
+    """Kurzinfo nach kurzem Verweilen mit der Maus (oder bei Tastaturfokus)."""
+
+    def __init__(self, widget, text, delay=600):
+        self.w, self.text, self.delay, self.tip, self.job = widget, text, delay, None, None
+        for ev, fn in (("<Enter>", self._schedule), ("<FocusIn>", self._schedule),
+                       ("<Leave>", self._hide), ("<FocusOut>", self._hide), ("<Button-1>", self._hide)):
+            widget.bind(ev, fn, add="+")
+
+    def _schedule(self, e=None):
+        self._hide()
+        self.job = self.w.after(self.delay, self._show)
+
+    def _show(self):
+        self.job = None
+        if not self.w.winfo_viewable():
+            return
+        self.tip = tk.Toplevel(self.w)
+        self.tip.wm_overrideredirect(True)
+        tk.Label(self.tip, text=self.text, bg=C["ink"], fg=C["paper"], font=F["small"], padx=8, pady=4).pack()
+        self.tip.update_idletasks()
+        x = self.w.winfo_rootx() + self.w.winfo_width() - self.tip.winfo_reqwidth()
+        self.tip.wm_geometry(f"+{max(x, 0)}+{self.w.winfo_rooty() + self.w.winfo_height() + 4}")
+
+    def _hide(self, e=None):
+        if self.job:
+            self.w.after_cancel(self.job)
+            self.job = None
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
 
 
 class FlatButton(tk.Label):
@@ -5409,19 +5611,22 @@ class FlatButton(tk.Label):
     def __init__(self, master, text, command, variant="ghost"):
         v = self.variants()[variant]
         edge = v.get("edge")
+        # Per Tab erreichbar: der Rahmen zeigt den Fokus (auf der Leiste Signalgelb, sonst Fokusfarbe)
+        ring = C["signal"] if variant == "bar" else C["focus"] if variant == "ghost" else C["ink"]
         super().__init__(master, text=text, bg=v["bg"], fg=v["fg"], font=F[v["font"]], cursor="hand2",
-                         padx=16 if variant == "primary" else 11, pady=5 if edge else 6,
-                         highlightthickness=1 if edge else 0, highlightbackground=edge or v["bg"],
-                         highlightcolor=edge or v["bg"])
+                         padx=16 if variant == "primary" else 11, pady=4 if edge else 5, takefocus=1,
+                         highlightthickness=2, highlightbackground=edge or v["bg"], highlightcolor=ring)
         self.v, self.command, self._disabled = v, command, False
         self.bind("<Enter>", lambda e: self._disabled or self.configure(bg=v["hover"], fg=v["hfg"]))
         self.bind("<Leave>", lambda e: self._disabled or self.configure(bg=v["bg"], fg=v["fg"]))
         self.bind("<Button-1>", lambda e: self._disabled or self.command())
+        for key in ("<Return>", "<KP_Enter>", "<space>"):
+            self.bind(key, lambda e: (self._disabled or self.command(), "break")[1])
 
     def state(self, flags):
         self._disabled = "disabled" in flags
         self.configure(fg=_mix(self.v["bg"], self.v["fg"], 0.45) if self._disabled else self.v["fg"], bg=self.v["bg"],
-                       cursor="arrow" if self._disabled else "hand2")
+                       cursor="arrow" if self._disabled else "hand2", takefocus=0 if self._disabled else 1)
 
 
 class FilterTabs(tk.Frame):
@@ -5465,7 +5670,7 @@ class FilterTabs(tk.Frame):
                 w.configure(bg=C["hall"])
             name.configure(fg=C["ink"] if active else C["muted"],
                            font=("Bahnschrift SemiBold", F["tab"][1]) if active else F["tab"])
-            cnt.configure(fg=C["ink"] if active else C["faint"])
+            cnt.configure(fg=C["ink"] if active else C["muted"])
             bar.configure(bg=C["signal"] if active else C["hall"])
 
     def update_counts(self, counts):
@@ -5474,7 +5679,7 @@ class FilterTabs(tk.Frame):
             # leere Problem-Reiter abdunkeln, damit die gefüllten auffallen
             if f in ("Bitte prüfen", "Nicht sendbar / Fehler", "Probleme") and f != self.var.get():
                 self.tabs[f][2].configure(fg=C["amber_ink"] if n and f == "Bitte prüfen" else
-                                          C["red_ink"] if n else C["faint"])
+                                          C["red_ink"] if n else C["muted"])
 
 
 class Placeholder:
@@ -5497,7 +5702,7 @@ class Placeholder:
         if not self.e.get():
             self.shown = True
             self.e.insert(0, self.text)
-            self.e.configure(fg=C["faint"])
+            self.e.configure(fg=C["muted"])
 
 
 def fmt_eur(v):
@@ -5523,7 +5728,7 @@ class InfoCard(tk.Frame):
         t.tag_configure("b", font=F["body_b"])
         t.tag_configure("muted", foreground=C["muted"])
         t.tag_configure("small", font=F["small"], foreground=C["muted"])
-        t.tag_configure("small_muted", font=F["small"], foreground=C["faint"])
+        t.tag_configure("small_muted", font=F["small"], foreground=C["muted"])
         t.tag_configure("mono", font=F["mono"], foreground=C["green_ink"])
         t.tag_configure("ok", foreground=C["green_ink"])
         t.tag_configure("err", foreground=C["red_ink"], font=F["body_b"], lmargin2=22)
@@ -5626,13 +5831,33 @@ class PrintDialog(tk.Toplevel):
         self.pick = tk.BooleanVar(value=pick)
         ttk.Checkbutton(f, text="Pickliste mitdrucken (A4: welche Artikel aus dem Lager geholt werden müssen)",
                         variable=self.pick).grid(row=r + 4, column=0, sticky="w")
+        # Wohin geht der Druck? Sichtbar, bevor gedruckt wird
+        cfg, direct = master.cfg, master.cfg["print_direct"] == "1"
+        ttk.Label(f, text="Drucker", font=F["section"]).grid(row=r + 5, column=0, sticky="w", pady=(12, 0))
+        target = ttk.Label(f, text="", justify="left")
+        target.grid(row=r + 6, column=0, sticky="w")
+
+        def where(key):
+            return (cfg[key] or "Windows-Standarddrucker") if direct else "Auswahl im Windows-Druckdialog"
+
+        def show_target(*a):
+            lines = [f"Labels  →  {where('printer_' + self.paper.get().lower())}"]
+            if self.pick.get():
+                lines.append(f"Pickliste  →  {where('printer_a4')}")
+            target.configure(text="\n".join(lines))
+        self.paper.trace_add("write", show_target)
+        self.pick.trace_add("write", show_target)
+        show_target()
         b = ttk.Frame(f)
-        b.grid(row=r + 5, column=0, sticky="e", pady=(14, 0))
-        ttk.Button(b, text="Nur Pickliste…", command=lambda: self.ok("picklist")).pack(side="left", padx=(0, 18))
-        ttk.Button(b, text="Drucken…", command=lambda: self.ok("print")).pack(side="left")
-        ttk.Button(b, text="Als PDF öffnen", command=lambda: self.ok("pdf")).pack(side="left", padx=(6, 0))
-        ttk.Button(b, text="Abbrechen", command=self.destroy).pack(side="left", padx=(6, 0))
+        b.grid(row=r + 7, column=0, sticky="ew", pady=(16, 0))
+        FlatButton(b, "Nur Pickliste", lambda: self.ok("picklist"), "ghost").pack(side="left")
+        FlatButton(b, "Abbrechen", self.destroy, "ghost").pack(side="right")
+        go = FlatButton(b, "Drucken" if direct else "Drucken…", lambda: self.ok("print"), "primary")
+        go.pack(side="right", padx=(12, 6))
+        FlatButton(b, "Als PDF öffnen", lambda: self.ok("pdf"), "ghost").pack(side="right")
         self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.ok("print"))
+        self.after(50, go.focus_set)
         center_over(self, master)
         self.grab_set()
         self.wait_window()
@@ -5982,15 +6207,19 @@ class SettingsDialog(tk.Toplevel):
     def _p_general(self, pg):
         g = self._head(pg, "Drucken", top=0)
         printers = list_printers()
-        for key, label in (("printer_a6", "Etikettendrucker (Labels A6)"),
-                           ("printer_a4", "Bürodrucker (A4, Pickliste)")):
+        for key, label in (("printer_a6", "Etikettendrucker (A6)"), ("printer_a4", "Bürodrucker (A4)")):
             r = g.grid_size()[1]
-            ttk.Label(g, text=label, style="Card.TLabel", width=28).grid(row=r, column=0, sticky="w", pady=3)
-            var = self._var(key)
+            ttk.Label(g, text=label, style="Card.TLabel", width=24).grid(row=r, column=0, sticky="w", pady=3)
+            var = self._var(key, PRINTER_DEFAULT)
             cb = ttk.Combobox(g, textvariable=var, width=46, state="readonly" if printers else "normal",
-                              values=[""] + sorted(set(printers) | ({var.get()} - {""}), key=str.lower))
+                              values=[PRINTER_DEFAULT] + sorted(set(printers) | ({var.get()} - {PRINTER_DEFAULT}),
+                                                                key=str.lower))
             cb.grid(row=r, column=1, sticky="w")
-            cb.bind("<<ComboboxSelected>>", lambda e, v=var: v.get() and self.flags["print_direct"].set(True))
+            # einen festen Drucker wählen heißt: ohne Nachfrage dorthin drucken
+            cb.bind("<<ComboboxSelected>>",
+                    lambda e, v=var: v.get() != PRINTER_DEFAULT and self.flags["print_direct"].set(True))
+        ttk.Label(g, text="A4 gilt für Labels im A4-Format und die Pickliste.", style="CardMuted.TLabel").grid(
+            row=g.grid_size()[1], column=1, sticky="w")
         self._check(g, "print_direct", "Ohne Druckdialog direkt auf diese Drucker drucken (leer = Windows-Standarddrucker)")
         self._check(g, "save_label_pdf", "Label-PDFs zusätzlich in diesen Ordner kopieren:")
         self._folder(g, self._var("label_dir"))
@@ -6351,6 +6580,9 @@ class SettingsDialog(tk.Toplevel):
         cfg["color_theme"] = self.theme.get()
         for k, v in self.custom.items():
             cfg[k] = v.get()
+        for k in ("printer_a6", "printer_a4"):
+            if cfg[k] == PRINTER_DEFAULT:
+                cfg[k] = ""
 
     def _repo(self):
         repo = self.update_repo.get().strip().strip("/")
