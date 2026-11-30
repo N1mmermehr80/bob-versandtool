@@ -1352,7 +1352,7 @@ class S4TError(Exception):
 S4T_PATH = "/services/ecs-ws.ecs-wsHttpsSoap11Endpoint/"
 S4T_INTERVAL_MS = 5 * 60 * 1000  # automatischer Abgleich im Hintergrund
 S4T_NS = "http://webservice.web.speed4trade.com"
-S4T_PARAM = {"updateOrderStatus": "argRequestData"}  # alle anderen Methoden: requestData (siehe WSDL)
+S4T_PARAM = {"updateOrderStatus": "argRequestData", "fetchOrderDocuments": "argRequestData"}  # sonst requestData (WSDL)
 
 
 def s4t_fingerprint(host):
@@ -2115,7 +2115,10 @@ class FolderBackend:
         hidden = {"deleted": {}, "completed": {}}
         for name, h in self._read_many("ausgeblendet").items():
             h = h or {}
-            hidden.setdefault(h.get("kind", "deleted"), {})[h.get("ref", name[:-5])] = h.get("at", "")
+            ref = h.get("ref", name[:-5])
+            hidden.setdefault(h.get("kind", "deleted"), {})[ref] = h.get("at", "")
+            if h.get("kind") == "completed" and not (h.get("data") or {}).get("tracking"):
+                hidden.setdefault("reopen", set()).add(ref)
         return orders, hidden
 
     # ----- Schreiben
@@ -2486,8 +2489,10 @@ class DbBackend:
         rows = self.db.select_all("versand_auftraege", "ref,version,data,created,updated_by,updated_at",
                                   "created.asc,ref.asc")
         hidden = {"deleted": {}, "completed": {}}
-        for h in self.db.select_all("versand_ausgeblendet", "ref,kind,at", "ref.asc"):
+        for h in self.db.select_all("versand_ausgeblendet", "ref,kind,at,tracking:data->>tracking", "ref.asc"):
             hidden.setdefault(h["kind"], {})[h["ref"]] = h.get("at") or ""
+            if h["kind"] == "completed" and not h.get("tracking"):
+                hidden.setdefault("reopen", set()).add(h["ref"])
         self._pull_labels(rows)
         return rows, hidden
 
@@ -3146,6 +3151,7 @@ class App(tk.Tk):
         self.source = ""
         self.deleted = {}            # Auftragsnummer -> Zeitpunkt, aus der Liste gelöscht
         self.completed = {}          # Auftragsnummer -> Zeitpunkt, erledigt und automatisch entfernt
+        self.reopen = set()          # davon ohne Sendungsnummer: kommen wieder, wenn sie in S4T wieder offen sind
         self.q = queue.Queue()
         self.busy = False
         self._hold = set()           # gedruckt, aber noch nicht bestätigt: nicht automatisch entfernen
@@ -3951,6 +3957,8 @@ class App(tk.Tk):
                 except (OSError, Conflict):
                     continue
             self.completed[o.ref] = stamp
+            if not o.tracking:
+                self.reopen.add(o.ref)
             self._synced.pop(o.ref, None)
             append_log(o, "Selbstabholung, aus Liste entfernt" if o.ref in pickups
                        else "in Speed4Trade nicht mehr offen, aus Liste entfernt")
@@ -3978,6 +3986,7 @@ class App(tk.Tk):
                         BACKEND.unhide(ref)
             else:
                 new = [o for o in new if o.ref not in self.deleted]
+        self._reopen_s4t(new)
         if BACKEND is not None:
             return self._import_shared(source, new, title, quiet)
         existing = {o.ref for o in self.orders}
@@ -4012,6 +4021,26 @@ class App(tk.Tk):
             messagebox.showinfo(APP_NAME, f"{title}:\n\n• " + "\n• ".join(parts))
         return len(added)
 
+    def _reopen_s4t(self, new):
+        """Aufträge, die der Abgleich entfernt hat, weil sie in Speed4Trade nicht mehr offen waren, wieder
+        aufnehmen, sobald Speed4Trade sie erneut als offen meldet (z. B. Status dort kurz geändert). Nur ohne
+        Sendungsnummer – versendete oder von Hand gelöschte Aufträge bleiben ausgeblendet."""
+        known = {o.ref for o in self.orders}
+        back = []
+        for o in new:
+            if not o.s4t_id or o.ref in known or o.ref not in self.completed or o.ref not in self.reopen:
+                continue
+            if BACKEND is not None:
+                try:
+                    BACKEND.unhide(o.ref)
+                except (OSError, Conflict):
+                    continue
+            self.completed.pop(o.ref, None)
+            self.reopen.discard(o.ref)
+            append_log(o, "in Speed4Trade wieder offen, erneut aufgenommen")
+            back.append(o.ref)
+        return back
+
     def _link_s4t(self, new):
         """Aufträge, die schon aus einer CSV in der Liste stehen, mit Speed4Trade verknüpfen (für die Rückmeldung)."""
         by_ref = {o.ref: o for o in new if o.s4t_id}
@@ -4038,6 +4067,7 @@ class App(tk.Tk):
                 except (OSError, Conflict):
                     continue  # bleibt stehen, nächster Versuch beim nächsten Drucken/Export/Import
             self.completed[o.ref] = stamp
+            self.reopen.discard(o.ref)
             self._synced.pop(o.ref, None)
             append_log(o, "erledigt (gedruckt und exportiert), aus Liste entfernt")
             removed.append(o)
@@ -4671,7 +4701,7 @@ class App(tk.Tk):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"source": self.source, "saved": dt.datetime.now().isoformat(timespec="seconds"),
                            "orders": [o.to_dict() for o in self.orders], "deleted": self.deleted,
-                           "completed": self.completed},
+                           "completed": self.completed, "reopen": sorted(self.reopen)},
                           f, ensure_ascii=False)
             os.replace(tmp, SESSION_PATH)
         except Exception as e:
@@ -4695,6 +4725,7 @@ class App(tk.Tk):
         self.source = d.get("source", "")
         self.deleted = d.get("deleted", {})
         self.completed = d.get("completed", {})
+        self.reopen = set(d.get("reopen", []))
         self.refresh()
         saved = d.get("saved", "")[:16].replace("T", " ")
         self._update_status(f"Arbeitsliste vom {saved} wiederhergestellt.")
@@ -4865,6 +4896,7 @@ class App(tk.Tk):
             o.pick = picks.get(o.ref, 0)
             self.orders.append(o)
         self.deleted, self.completed = hidden.get("deleted", {}), hidden.get("completed", {})
+        self.reopen = hidden.get("reopen", set())
         self._sig = None
         self.refresh()
         self._update_status(f"Gemeinsame Liste geladen: {len(self.orders)} Aufträge.")
@@ -4948,6 +4980,7 @@ class App(tk.Tk):
             changed = True
         self.orders = merged
         self.deleted, self.completed = hidden.get("deleted", {}), hidden.get("completed", {})
+        self.reopen = hidden.get("reopen", set())
         self._sig = sig
         if changed:
             self.tree.delete(*self.tree.get_children())
