@@ -1485,6 +1485,23 @@ class S4T:
                 out.setdefault((o.findtext("order_id") or "").strip(), []).extend(docs)
         return out
 
+    def invoice_pdfs(self, order_id):
+        """Rechnungs-PDFs eines Auftrags aus Speed4Trade: [(Rechnungsnummer, Dateiname, PDF-Bytes)].
+        Rechnungen, deren Datei Speed4Trade nicht findet (leeres base64), fehlen."""
+        resp = self._call("fetchOrderDocuments", '<request method="fetchOrderDocuments" version="1.0.0"><filter>'
+                          f'<mandator_id filter_method="=" filter_value="{int(self.cfg["s4t_mandator"] or 1)}"/>'
+                          '<order_ids filter_method="IN"><filter_values>'
+                          f'<filter_value>{int(order_id)}</filter_value></filter_values></order_ids>'
+                          '<document_type filter_method="=" filter_value="invoice"/>'
+                          '<base64 filter_method="=" filter_value="true"/></filter></request>')
+        out = []
+        for d in resp.iter("document"):
+            b64 = "".join((d.findtext("base64_doc") or "").split())
+            if (d.findtext("document_type") or "").strip() == "invoice" and b64:
+                out.append(((d.findtext("external_document_number") or "").strip(),
+                            (d.findtext("document_name") or "").strip(), base64.b64decode(b64)))
+        return out
+
     def fetch_with_documents(self, default_weight):
         """Offene Aufträge abholen und ihre Dokumente dazulesen. Rückgabe: (Aufträge, Dokumente je Auftragsnummer
         oder None, Fehlertext). Ein Fehler beim Dokumentabruf (z. B. ältere CONNECT-Version) stoppt den Abruf nicht."""
@@ -2904,6 +2921,23 @@ def return_mail_text(o: Order, number, qr, cfg):
                "Packstation vorzeigen – dort wird das Label für Sie gedruckt. " if qr else "")
             + f"Die Rücksendung ist für Sie kostenlos.\n\nSendungsnummer der Rücksendung: {number}\n\n")
     return f"Ihr Retourenlabel zu Auftrag {o.ref}", body
+
+
+def invoice_mail_text(o: Order, numbers, cfg):
+    """Betreff und Text der Mail an den Kunden mit der Rechnung."""
+    nums = ", ".join(n for n in numbers if n)
+    bestellung = f"{o.ref} (eBay-Bestellung {o.ebay})" if o.ebay else o.ref
+    body = (f"Guten Tag {o.name or o.company},\n\n"
+            f"vielen Dank für Ihre Bestellung {bestellung}. Anbei erhalten Sie Ihre Rechnung"
+            + (f" {nums}" if nums else "") + " als PDF.\n\n"
+            "Bei Fragen antworten Sie gern auf diese E-Mail.\n\n"
+            "Mit freundlichen Grüßen\n" + (cfg["sender_company"] or cfg["sender_name"] or "") + "\n")
+    return f"Ihre Rechnung{' ' + nums if nums else ''} zu Auftrag {o.ref}", body
+
+
+def invoice_folder():
+    """Rechnungs-PDFs nur lokal am PC ablegen (Kundendaten, werden jedes Mal frisch aus Speed4Trade geholt)."""
+    return os.path.join(APP_DIR, "rechnungen")
 
 
 def return_folder():
@@ -5057,6 +5091,13 @@ class App(tk.Tk):
             m.add_command(label="An Speed4Trade als versendet melden…", command=self.report_s4t_current,
                           state="normal" if o.tracking and not o.s4t_reported else "disabled")
         m.add_command(label="Retourenlabel erstellen…", command=lambda: self.create_return(o))
+        if o.s4t_id:
+            inv = self._invoice_targets(o)
+            more = f" ({len(inv)} angehakte Aufträge)" if len(inv) > 1 else ""
+            state = "normal" if inv else "disabled"
+            m.add_separator()
+            m.add_command(label="Rechnung drucken" + more, command=lambda: self.print_invoices(inv), state=state)
+            m.add_command(label="Rechnung per Mail…" + more, command=lambda: self.mail_invoices(inv), state=state)
         m.add_separator()
         m.add_command(label="Aus Liste löschen…", command=lambda: self.delete_orders([o]))
         m.tk_popup(e.x_root, e.y_root)
@@ -5259,6 +5300,114 @@ class App(tk.Tk):
             os.startfile(target)
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Drucken fehlgeschlagen:\n{e}")
+
+    # ----- Rechnungen aus Speed4Trade
+    def _invoice_targets(self, o):
+        """Angeklickter Auftrag; ist er angehakt, alle angehakten – jeweils nur mit Rechnung in Speed4Trade."""
+        group = [x for x in self.orders if x.selected] if o.selected else [o]
+        return [x for x in group if x.s4t_id and x.invoices]
+
+    def _load_invoices(self, orders):
+        """Rechnungs-PDFs holen und lokal speichern. Rückgabe: ([(Auftrag, [(Nummer, Pfad)])], Fehlerliste)."""
+        os.makedirs(invoice_folder(), exist_ok=True)
+        s4t, got, errors = S4T(self.cfg), [], []
+        for o in orders:
+            try:
+                pdfs = s4t.invoice_pdfs(o.s4t_id)
+            except Exception as e:
+                errors.append(f"{o.ref}: {e}")
+                continue
+            if not pdfs:
+                errors.append(f"{o.ref}: Speed4Trade liefert keine Rechnungsdatei")
+                continue
+            files = []
+            for number, name, data in pdfs:
+                safe = re.sub(r'[\\/:*?"<>|]+', "_", number or os.path.splitext(name)[0] or "ohne_Nummer")
+                path = os.path.join(invoice_folder(), f"Rechnung_{safe}_Auftrag_{o.ref}.pdf")
+                with open(path, "wb") as f:
+                    f.write(data)
+                files.append((number, path))
+            got.append((o, files))
+        return got, errors
+
+    def print_invoices(self, orders):
+        """Rechnungen auf den Bürodrucker (A4). Druckdialog nur, wenn „ohne Druckdialog“ aus ist – und nur einmal."""
+        if self.busy or not orders:
+            return
+        self.busy = True
+        self.configure(cursor="watch")
+        self.update()
+        done, errors = 0, []
+        try:
+            got, errors = self._load_invoices(orders)
+            ask = self.cfg["print_direct"] != "1"
+            for o, files in got:
+                printed = []
+                for number, path in files:
+                    try:
+                        self.cfg["printer_a4"] = print_pdf(open(path, "rb").read(), int(self.wm_frame(), 16),
+                                                           self.cfg["printer_a4"], ask=ask,
+                                                           title=f"Rechnung {number or o.ref}")
+                        ask = False
+                        printed.append(number)
+                    except PrintCancelled:
+                        return
+                    except ImportError:
+                        os.startfile(path)  # Druckmodul fehlt (Entwicklungsumgebung)
+                        printed.append(number)
+                    except Exception as e:
+                        errors.append(f"{o.ref}: Drucken fehlgeschlagen – {e}")
+                if printed:
+                    done += len(printed)
+                    append_log(o, "Rechnung gedruckt: " + ", ".join(n for n in printed if n))
+            self.cfg.save()
+        finally:
+            self.busy = False
+            self.configure(cursor="")
+            if done:
+                self._update_status(f"{done} Rechnung(en) an {self.cfg['printer_a4'] or 'den Drucker'} gesendet.")
+        if errors:
+            messagebox.showwarning(APP_NAME, "Nicht alle Rechnungen wurden gedruckt:\n\n" + "\n".join(errors[:15]))
+
+    def mail_invoices(self, orders):
+        """Je Auftrag einen Outlook-Entwurf an den Kunden mit der Rechnung im Anhang öffnen."""
+        if self.busy or not orders:
+            return
+        no_mail = [o.ref for o in orders if not o.email]
+        orders = [o for o in orders if o.email]
+        if not orders:
+            return messagebox.showinfo(APP_NAME, "Für diesen Auftrag ist keine E-Mail-Adresse hinterlegt.")
+        if len(orders) > 1 and not messagebox.askyesno(
+                APP_NAME, f"Für {len(orders)} Aufträge je einen Outlook-Entwurf mit der Rechnung öffnen?"):
+            return
+        self.busy = True
+        self.configure(cursor="watch")
+        self.update()
+        opened, errors = 0, [f"{r}: keine E-Mail-Adresse" for r in no_mail]
+        try:
+            got, errs = self._load_invoices(orders)
+            errors += errs
+            for o, files in got:
+                subject, body = invoice_mail_text(o, [n for n, _ in files], self.cfg)
+                paths = [p for _, p in files]
+                try:
+                    outlook_draft(o.email, subject, body, paths)
+                    opened += 1
+                    append_log(o, "Rechnungs-Mail als Outlook-Entwurf erstellt")
+                except OSError as e:
+                    try:
+                        mail_fallback(o.email, subject, body, paths)
+                        errors.append(f"{o.ref}: Outlook ließ sich nicht steuern ({str(e)[:120]}) – neue Mail und "
+                                      "Ordner mit der Rechnung geöffnet, bitte PDF in die Mail ziehen")
+                    except OSError as e2:
+                        errors.append(f"{o.ref}: E-Mail konnte nicht geöffnet werden – {e2}")
+        finally:
+            self.busy = False
+            self.configure(cursor="")
+            if opened:
+                self._update_status(f"{opened} Rechnungs-Mail(s) als Outlook-Entwurf geöffnet.")
+        if errors:
+            messagebox.showwarning(APP_NAME, "Hinweise zum Rechnungsversand:\n\n" + "\n".join(errors[:15]))
 
     def print_pick_list(self, orders, action="print"):
         """Pickliste (A4) zu den Aufträgen drucken bzw. als PDF öffnen. Fehler hier blockieren den Labeldruck nicht."""
