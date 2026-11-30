@@ -315,6 +315,12 @@ def _to_kg(value, unit):
     return v / 1000 if u in ("g", "gr", "gramm") else v
 
 
+def _doc_order(d):
+    """Sortierschlüssel für Dokumente: numerische Belegnummer, sonst Dateiname (enthält einen Zeitstempel)."""
+    n = (d.get("number") or "").strip()
+    return (0, int(n), "") if n.isdigit() else (1, 0, d.get("name") or "")
+
+
 class Order:
     def __init__(self, ref):
         self.ref = ref
@@ -367,8 +373,20 @@ class Order:
 
     @property
     def invoices(self):
-        """Rechnungen, die in Speed4Trade am Auftrag liegen."""
-        return [d for d in self.docs if d.get("type") == "invoice"]
+        """Gültige Rechnungen in Speed4Trade: jede Stornorechnung hebt die jeweils älteste Rechnung auf
+        (Rechnungsnummern sind fortlaufend). Gibt es so viele Stornos wie Rechnungen, ist die Liste leer."""
+        inv = sorted((d for d in self.docs if d.get("type") == "invoice"), key=_doc_order)
+        return inv[len(self.cancellations):]
+
+    @property
+    def cancellations(self):
+        """Stornorechnungen am Auftrag."""
+        return [d for d in self.docs if d.get("type") == "cancellation invoice"]
+
+    @property
+    def invoice_cancelled(self):
+        """Rechnung(en) vorhanden, aber alle storniert."""
+        return bool(self.cancellations) and not self.invoices
 
     @property
     def busy_elsewhere(self):
@@ -3846,6 +3864,9 @@ class App(tk.Tk):
             hints.append(("⚠  " + o.local_msg, "warn"))
         for d in o.invoices:
             hints.append((f"✓  Rechnung liegt in Speed4Trade vor: {d['number'] or d['name']}", "info"))
+        if o.invoice_cancelled:
+            nums = ", ".join(d["number"] or d["name"] for d in o.cancellations)
+            hints.append((f"⚠  Rechnung in Speed4Trade storniert (Stornorechnung {nums})", "warn"))
         if o.needs_review:
             hints.append(("⚠  Gewicht nur geschätzt – Pakete/Gewicht per Doppelklick prüfen. "
                           "Wird von „Alle auswählen“ nicht erfasst.", "warn"))
@@ -5317,6 +5338,9 @@ class App(tk.Tk):
             except Exception as e:
                 errors.append(f"{o.ref}: {e}")
                 continue
+            valid = {d["number"] for d in o.invoices if d.get("number")}
+            if valid:  # stornierte Rechnungen nicht drucken/mailen
+                pdfs = [x for x in pdfs if x[0] in valid]
             if not pdfs:
                 errors.append(f"{o.ref}: Speed4Trade liefert keine Rechnungsdatei")
                 continue
