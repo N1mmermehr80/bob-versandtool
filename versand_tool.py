@@ -1602,6 +1602,31 @@ class _PRINTDLGW(ctypes.Structure):
                 ("hSetupTemplate", ctypes.c_void_p)]
 
 
+def list_printers():
+    """Namen der installierten Drucker (lokal und verbunden); außerhalb von Windows leer."""
+    try:
+        from ctypes import wintypes as W
+        ws = ctypes.windll.winspool.drv
+    except (AttributeError, OSError):
+        return []
+
+    class PRINTER_INFO_4W(ctypes.Structure):
+        _fields_ = [("pPrinterName", W.LPWSTR), ("pServerName", W.LPWSTR), ("Attributes", W.DWORD)]
+
+    ws.EnumPrintersW.argtypes = [W.DWORD, W.LPWSTR, W.DWORD, ctypes.c_void_p, W.DWORD,
+                                 ctypes.POINTER(W.DWORD), ctypes.POINTER(W.DWORD)]
+    flags = 0x2 | 0x4  # PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS
+    need, count = W.DWORD(0), W.DWORD(0)
+    ws.EnumPrintersW(flags, None, 4, None, 0, ctypes.byref(need), ctypes.byref(count))
+    if not need.value:
+        return []
+    buf = ctypes.create_string_buffer(need.value)
+    if not ws.EnumPrintersW(flags, None, 4, buf, need, ctypes.byref(need), ctypes.byref(count)):
+        return []
+    info = ctypes.cast(buf, ctypes.POINTER(PRINTER_INFO_4W))
+    return sorted({info[i].pPrinterName for i in range(count.value) if info[i].pPrinterName}, key=str.lower)
+
+
 def _devnames(k32, printer):
     """DEVNAMES-Block, damit der Druckdialog den zuletzt benutzten Drucker vorauswählt."""
     text = "\0" + printer + "\0\0"
@@ -5956,7 +5981,17 @@ class SettingsDialog(tk.Toplevel):
     # ----- Reiter
     def _p_general(self, pg):
         g = self._head(pg, "Drucken", top=0)
-        self._check(g, "print_direct", "Ohne Druckdialog direkt auf den zuletzt gewählten Drucker drucken")
+        printers = list_printers()
+        for key, label in (("printer_a6", "Etikettendrucker (Labels A6)"),
+                           ("printer_a4", "Bürodrucker (A4, Pickliste)")):
+            r = g.grid_size()[1]
+            ttk.Label(g, text=label, style="Card.TLabel", width=28).grid(row=r, column=0, sticky="w", pady=3)
+            var = self._var(key)
+            cb = ttk.Combobox(g, textvariable=var, width=46, state="readonly",
+                              values=[""] + sorted(set(printers) | ({var.get()} - {""}), key=str.lower))
+            cb.grid(row=r, column=1, sticky="w")
+            cb.bind("<<ComboboxSelected>>", lambda e, v=var: v.get() and self.flags["print_direct"].set(True))
+        self._check(g, "print_direct", "Ohne Druckdialog direkt auf diese Drucker drucken (leer = Windows-Standarddrucker)")
         self._check(g, "save_label_pdf", "Label-PDFs zusätzlich in diesen Ordner kopieren:")
         self._folder(g, self._var("label_dir"))
         g = self._head(pg, "Protokoll", f"Einstellungen und Protokoll dieses Arbeitsplatzes liegen in {APP_DIR}",
