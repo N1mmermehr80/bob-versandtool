@@ -108,6 +108,7 @@ DEFAULTS = {
     "print_direct": "0",
     "printer_a6": "",          # zuletzt gewählter Drucker je Format (pro PC)
     "printer_a4": "",
+    "pick_list": "0",          # beim Sammeldruck eine Pickliste (A4) mit ausgeben
     "save_label_pdf": "0",
     "label_dir": "",
     # Speed4Trade CONNECT (Webservice) – ebenfalls firmenspezifisch, daher leer
@@ -1763,6 +1764,133 @@ def merge_pdfs(parts, target):
     with open(target, "wb") as f:
         w.write(f)
     return len(w.pages)
+
+
+# --------------------------------------------------------------------------- Pickliste (A4, ohne Zusatzbibliothek)
+
+# Zeichenbreiten Helvetica (1/1000 em) für ASCII 32–126, Umlaute separat; reicht zum Kürzen langer Texte
+_HELV_W = dict(zip(map(chr, range(32, 127)), [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556,
+    556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667,
+    556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556,
+    556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722,
+    500, 500, 500, 334, 260, 334, 584]))
+_HELV_W.update({"ä": 556, "ö": 556, "ü": 556, "Ä": 667, "Ö": 778, "Ü": 722, "ß": 611, "…": 1000, "×": 584})
+
+
+def _tw(s, size, bold=False):
+    return sum(_HELV_W.get(c, 556) for c in s) * size / 1000 * (1.07 if bold else 1.0)
+
+
+def _fit(s, width, size, bold=False):
+    """Text auf die Breite kürzen (mit …)."""
+    s = " ".join(str(s).split())
+    if _tw(s, size, bold) <= width:
+        return s
+    while s and _tw(s + "…", size, bold) > width:
+        s = s[:-1]
+    return s.rstrip() + "…"
+
+
+def _pdf_str(s):
+    b = s.encode("cp1252", "replace")
+    return "(" + b.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)").decode("latin-1") + ")"
+
+
+def simple_pdf(pages, size=(595.28, 841.89)):
+    """Minimal-PDF aus Seiten mit Zeichenbefehlen (Content-Streams), Schriften F1 = Helvetica, F2 = Helvetica-Bold."""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"]
+    kids = []
+    for content in pages:
+        data = content.encode("latin-1")
+        objs.append(f"<< /Length {len(data)} >>\nstream\n".encode("latin-1") + data + b"\nendstream")
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size[0]} {size[1]}] "
+                    f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {len(objs)} 0 R >>")
+        kids.append(f"{len(objs)} 0 R")
+    objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+    out, offsets = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"), []
+    for n, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{n} 0 obj\n".encode() + (o if isinstance(o, bytes) else o.encode("latin-1")) + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += "".join(f"{x:010d} 00000 n \n" for x in offsets).encode()
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+def _natkey(s):
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"(\d+)", s.upper())]
+
+
+def pick_list_pdf(orders, stamp, user=""):
+    """Pickliste zu einem Sammeldruck: alle Artikel zusammengefasst (Gesamtmenge je Artikel zum Holen aus dem
+    Lager, nach Artikelnummer sortiert)."""
+    W, H, M = 595.28, 841.89, 36
+    pages, ops = [], []
+    y = 0.0
+
+    def text(x, yy, s, size=9, bold=False):
+        ops.append(f"BT /{'F2' if bold else 'F1'} {size} Tf {x:.1f} {yy:.1f} Td {_pdf_str(s)} Tj ET")
+
+    def new_page():
+        nonlocal ops, y
+        ops = []
+        pages.append(ops)
+        text(M, H - M - 12, "Pickliste", 15, True)
+        text(M + 80, H - M - 12, f"Sammeldruck {stamp}" + (f"  ·  {user}" if user else ""), 9)
+        ops.append(f"0.6 w {M} {H - M - 20:.1f} m {W - M:.1f} {H - M - 20:.1f} l S")
+        y = H - M - 38
+
+    def need(h):
+        if y - h < M + 20:
+            new_page()
+
+    def header(cols):
+        nonlocal y
+        ops.append(f"0.9 g {M} {y - 4:.1f} {W - 2 * M:.1f} 15 re f 0 g")
+        for x, label in cols:
+            text(x, y, label, 8, True)
+        y -= 17
+
+    def box(x, yy):
+        ops.append(f"0.8 w {x:.1f} {yy - 2:.1f} 9 9 re S")
+
+    agg = {}
+    for o in orders:
+        for i in o.items:
+            key = (i["sku"] or i["name"]).strip().upper()
+            a = agg.setdefault(key, {"sku": i["sku"], "name": i["name"], "qty": 0, "refs": []})
+            a["qty"] += i["qty"]
+            a["name"] = a["name"] or i["name"]
+            if o.ref not in a["refs"]:
+                a["refs"].append(o.ref)
+    rows = sorted(agg.values(), key=lambda a: _natkey(a["sku"] or "~" + a["name"]))
+    total = sum(a["qty"] for a in rows)
+    new_page()
+    text(M, y, f"Aus dem Lager holen: {len(rows)} Artikel, {total:g} Stück, {len(orders)} Aufträge", 11, True)
+    y -= 22
+    cx = [M + 4, M + 22, M + 70, M + 200, M + 400]  # Haken, Menge, Artikelnummer, Bezeichnung, Aufträge
+    cols1 = list(zip(cx, ["", "Menge", "Artikelnummer", "Bezeichnung", "Aufträge"]))
+    header(cols1)
+    for a in rows:
+        need(16)
+        if y > H - M - 40:  # neue Seite: Kopfzeile wiederholen
+            header(cols1)
+        box(cx[0], y)
+        text(cx[1], y, f"{a['qty']:g}", 10, True)
+        text(cx[2], y, _fit(a["sku"] or "–", cx[3] - cx[2] - 6, 10, True), 10, True)
+        text(cx[3], y, _fit(a["name"], cx[4] - cx[3] - 6, 9), 9)
+        refs = ", ".join(a["refs"])
+        text(cx[4], y, refs if _tw(refs, 8) <= W - M - cx[4] else f"{len(a['refs'])} Aufträge", 8)
+        ops.append(f"0.85 G 0.4 w {M} {y - 5:.1f} m {W - M:.1f} {y - 5:.1f} l S 0 G")
+        y -= 16
+
+    for n, p in enumerate(pages, 1):
+        p.append(f"BT /F1 8 Tf {W - M - 50:.1f} {M - 4:.1f} Td {_pdf_str(f'Seite {n} von {len(pages)}')} Tj ET")
+    return simple_pdf(["\n".join(p) for p in pages], (W, H))
 
 
 # --------------------------------------------------------------------------- Gemeinsamer Ordner (mehrere Arbeitsplätze)
@@ -4831,13 +4959,19 @@ class App(tk.Tk):
         if not with_label:
             messagebox.showinfo(APP_NAME, "Es sind noch keine Labels vorhanden.")
             return
-        dlg = PrintDialog(self, with_label, self.cfg["label_paper"])
+        dlg = PrintDialog(self, with_label, self.cfg["label_paper"], self.cfg["pick_list"] == "1")
         if not dlg.result:
             return
-        orders, paper, action = dlg.result
+        orders, paper, action, pick = dlg.result
         orders = sorted(orders, key=lambda o: o.pick or float("inf"))  # in der Reihenfolge des Anhakens
         self.cfg["label_paper"] = paper
+        if action != "picklist":
+            self.cfg["pick_list"] = "1" if pick else "0"
         self.cfg.save()
+        if action == "picklist":
+            self.print_pick_list(orders)
+            return
+        self._pick_pending = pick
         self.busy = True
         self.status.set("Bereite Sammeldruck vor…")
         self.progress.configure(mode="indeterminate")
@@ -4905,6 +5039,9 @@ class App(tk.Tk):
         stamp = dt.datetime.now().strftime("%d.%m. %H:%M")
         for o in orders:
             o.printed = stamp
+        if getattr(self, "_pick_pending", False):
+            self._pick_pending = False
+            self.print_pick_list(orders, "print" if printed else "pdf")
         self.refresh()
         self._show_details()
         self.save_session()
@@ -4912,6 +5049,41 @@ class App(tk.Tk):
         self._update_status(f"Sammeldruck: {len(orders)} Aufträge, {pages} Seite(n) – "
                             + (f"an {printed} gesendet." if printed else "PDF geöffnet, bitte drucken (Strg+P).")
                             + (f" {len(removed)} erledigte Aufträge entfernt." if removed else ""))
+
+    def print_pick_list(self, orders, action="print"):
+        """Pickliste (A4) zu den Aufträgen drucken bzw. als PDF öffnen. Fehler hier blockieren den Labeldruck nicht."""
+        now = dt.datetime.now()
+        try:
+            target = os.path.join(PRINT_DIR, f"pickliste_{now:%Y%m%d_%H%M%S}.pdf")
+            os.makedirs(PRINT_DIR, exist_ok=True)
+            pdf = pick_list_pdf(orders, now.strftime("%d.%m.%Y %H:%M"), USER)
+            with open(target, "wb") as f:
+                f.write(pdf)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Pickliste konnte nicht erstellt werden:\n{e}")
+            return
+        if action == "print":
+            self.busy = True
+            self.configure(cursor="watch")
+            self.update()
+            try:
+                self.cfg["printer_a4"] = print_pdf(pdf, int(self.wm_frame(), 16), self.cfg["printer_a4"],
+                                                   ask=self.cfg["print_direct"] != "1", title="Pickliste")
+                self.cfg.save()
+                self._update_status(f"Pickliste an {self.cfg['printer_a4']} gesendet.")
+                return
+            except PrintCancelled:
+                return
+            except ImportError:
+                pass  # Druckmodul fehlt (Entwicklungsumgebung) – PDF öffnen
+            except Exception as e:
+                if not messagebox.askyesno(APP_NAME, f"Pickliste drucken fehlgeschlagen:\n{e}\n\n"
+                                                     "Stattdessen das PDF öffnen?"):
+                    return
+            finally:
+                self.busy = False
+                self.configure(cursor="")
+        os.startfile(target)
 
     def export(self):
         rows = [o for o in self.orders if o.tracking and not o.exported]  # nur neue Sendungsnummern
@@ -5389,7 +5561,7 @@ class ManualDialog(tk.Toplevel):
 
 
 class PrintDialog(tk.Toplevel):
-    def __init__(self, master, orders, paper):
+    def __init__(self, master, orders, paper, pick=False):
         super().__init__(master)
         self.result = None
         self.orders = orders
@@ -5425,8 +5597,13 @@ class PrintDialog(tk.Toplevel):
                         variable=self.paper).grid(row=r + 1, column=0, sticky="w")
         ttk.Radiobutton(f, text="A4 – Bürodrucker (mehrere Labels pro Seite, lädt von Sendcloud)", value="A4",
                         variable=self.paper).grid(row=r + 2, column=0, sticky="w")
+        ttk.Label(f, text="Pickliste", font=F["section"]).grid(row=r + 3, column=0, sticky="w", pady=(12, 0))
+        self.pick = tk.BooleanVar(value=pick)
+        ttk.Checkbutton(f, text="Pickliste mitdrucken (A4: welche Artikel aus dem Lager geholt werden müssen)",
+                        variable=self.pick).grid(row=r + 4, column=0, sticky="w")
         b = ttk.Frame(f)
-        b.grid(row=r + 3, column=0, sticky="e", pady=(14, 0))
+        b.grid(row=r + 5, column=0, sticky="e", pady=(14, 0))
+        ttk.Button(b, text="Nur Pickliste…", command=lambda: self.ok("picklist")).pack(side="left", padx=(0, 18))
         ttk.Button(b, text="Drucken…", command=lambda: self.ok("print")).pack(side="left")
         ttk.Button(b, text="Als PDF öffnen", command=lambda: self.ok("pdf")).pack(side="left", padx=(6, 0))
         ttk.Button(b, text="Abbrechen", command=self.destroy).pack(side="left", padx=(6, 0))
@@ -5442,7 +5619,7 @@ class PrintDialog(tk.Toplevel):
         lst = self.choices[self.choice.get()][1]
         if not lst:
             return
-        self.result = (lst, self.paper.get(), action)
+        self.result = (lst, self.paper.get(), action, self.pick.get())
         self.destroy()
 
 
