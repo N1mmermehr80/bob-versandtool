@@ -1606,7 +1606,7 @@ def list_printers():
     """Namen der installierten Drucker (lokal und verbunden); außerhalb von Windows leer."""
     try:
         from ctypes import wintypes as W
-        ws = ctypes.windll.winspool.drv
+        ws = ctypes.WinDLL("winspool.drv")  # Name mit Endung, sonst sucht Windows nach winspool.dll
     except (AttributeError, OSError):
         return []
 
@@ -5987,7 +5987,7 @@ class SettingsDialog(tk.Toplevel):
             r = g.grid_size()[1]
             ttk.Label(g, text=label, style="Card.TLabel", width=28).grid(row=r, column=0, sticky="w", pady=3)
             var = self._var(key)
-            cb = ttk.Combobox(g, textvariable=var, width=46, state="readonly",
+            cb = ttk.Combobox(g, textvariable=var, width=46, state="readonly" if printers else "normal",
                               values=[""] + sorted(set(printers) | ({var.get()} - {""}), key=str.lower))
             cb.grid(row=r, column=1, sticky="w")
             cb.bind("<<ComboboxSelected>>", lambda e, v=var: v.get() and self.flags["print_direct"].set(True))
