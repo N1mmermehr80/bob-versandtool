@@ -1,4 +1,6 @@
-# S4T Versandzentrale
+# Order Desk
+
+_Früher „S4T Versandzentrale“. Programmdatei und Einstellungsordner heißen weiter `BOB-Sendcloud-Versand`._
 
 Holt offene Aufträge direkt aus Speed4Trade CONNECT (oder liest den S4T-Versandexport `GLS_*.csv`), legt ausgewählte Aufträge als DHL-Sendung bei Sendcloud an und meldet die Sendungsnummern an Speed4Trade zurück (bzw. exportiert sie als CSV).
 
@@ -30,6 +32,8 @@ Holt offene Aufträge direkt aus Speed4Trade CONNECT (oder liest den S4T-Versand
 **Neue Sendung aus dem Archiv:** In der Sendungsverfolgung eine frühere Sendung auswählen → **Neue Sendung daraus…** (Knopf oder Rechtsklick), z. B. für eine Nachlieferung. Empfänger, Inhalt, Warenwert und Pakete werden übernommen, die Referenz wird `<Auftrag>-2`, `-3` … Die Daten kommen aus der Liste, aus dem gemeinsamen Ordner (erledigte Aufträge ab Version 1.0.19) oder aus Speed4Trade.
 
 **Retourenlabel (DHL):** Rechtsklick auf einen Auftrag oder in der Sendungsverfolgung **Retourenlabel…** → Kundenadresse prüfen, Gewicht und Warenwert angeben. Das Tool erzeugt über die DHL-Retouren-API ein Label (PDF) und einen QR-Code (für Filiale/Packstation), legt beides im gemeinsamen Ordner unter `retouren` ab und öffnet in Outlook einen Entwurf an den Kunden mit beiden Anhängen (Outlook wird direkt angesteuert; geht das nicht, öffnet sich eine neue Mail mit Text und der Ordner zum Hineinziehen der Anhänge). Die Retoure erscheint in der Sendungsverfolgung („Über: Retoure“); dort per Rechtsklick **Retourenlabel öffnen**, **Retouren-Mail an den Kunden erstellen…** (erneut) oder den Ordner öffnen. Nur aus Deutschland, nicht von Packstationen. Einrichtung: Einstellungen → DHL → **Retouren-Abrechnungsnr.** (Verfahren 07) eintragen, neben Retouren-Empfänger-ID **Bei DHL abrufen**, Speichern.
+
+**Alle Aufträge:** Knopf **Alle Aufträge** in der Kopfleiste öffnet ein eigenes Fenster mit allen Speed4Trade-Aufträgen der letzten 90 Tage in jedem Status (offen, Rückstand, versendet/abgeschlossen, storniert) – Reiter mit Zähler, Suche über Auftrag, Kunde, Ort, Artikel, Sendungs-, eBay- und Rechnungsnummer. Ältere Aufträge: Auftragsnummer eingeben und Enter, dann wird direkt in Speed4Trade gesucht. Details zeigen Adresse, Artikel, Pakete, Rechnung/Storno; Aktionen: Rechnung drucken/per Mail, Bei DHL öffnen, Neue Sendung daraus, Retourenlabel. Erster Abruf ca. 20 s, danach alle 5 min nur Änderungen (`last_changed`). Der Stand liegt nur lokal in `%APPDATA%\BOB-Sendcloud-Versand\s4t_alle_auftraege.json`. Die Versand-Arbeitsliste bleibt davon unberührt.
 
 **Rechnungen (Speed4Trade):** Rechtsklick auf einen Auftrag mit Rechnung → **Rechnung drucken** (Bürodrucker aus Einstellungen → Drucken; Druckdialog nur, wenn „ohne Druckdialog“ aus ist) oder **Rechnung per Mail…** (Outlook-Entwurf an den Kunden mit der Rechnung im Anhang, zum Prüfen und Absenden; ohne Outlook-Steuerung neue Mail + Ordner). Ist der angeklickte Auftrag angehakt, gilt das für alle angehakten Aufträge mit Rechnung. Die PDF wird jedes Mal frisch über `fetchOrderDocuments` (base64) aus Speed4Trade geholt und nur lokal unter `%APPDATA%\BOB-Sendcloud-Versand\rechnungen\` abgelegt. Druck und Mail stehen im Protokoll.
 

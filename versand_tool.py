@@ -1,5 +1,5 @@
 """
-S4T Versandzentrale
+Order Desk (früher „S4T Versandzentrale“)
 Liest den S4T-Versandexport ("GLS_*.csv", versendet wird mit DHL), korrigiert bekannte
 Exportfehler, zeigt die Aufträge an, legt ausgewählte Sendungen bei Sendcloud an und
 exportiert die Sendungsnummern.
@@ -31,7 +31,7 @@ from xml.sax.saxutils import escape as xml_escape
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_NAME = "S4T Versandzentrale"
+APP_NAME = "Order Desk"
 APP_VERSION = "1.0.0"  # wird beim Release-Build aus dem Git-Tag (v1.2.3) gesetzt
 # GitHub-Repository für die Updateprüfung, Format "besitzer/repo". Leer = keine Updateprüfung.
 UPDATE_REPO = "N1mmermehr80/bob-versandtool"
@@ -373,10 +373,17 @@ class Order:
 
     @property
     def invoices(self):
-        """Gültige Rechnungen in Speed4Trade: jede Stornorechnung hebt die jeweils älteste Rechnung auf
-        (Rechnungsnummern sind fortlaufend). Gibt es so viele Stornos wie Rechnungen, ist die Liste leer."""
-        inv = sorted((d for d in self.docs if d.get("type") == "invoice"), key=_doc_order)
-        return inv[len(self.cancellations):]
+        """Gültige Rechnungen in Speed4Trade. Belege nach Nummer (fortlaufend, gemeinsamer Nummernkreis) durchgehen:
+        eine Stornorechnung hebt die letzte Rechnung davor auf; Rechnungen nach einem Storno bleiben gültig.
+        Oft führt S4T nach einem Storno nur noch die Stornorechnung – dann ist die Liste leer."""
+        valid = []
+        for d in sorted((d for d in self.docs if d.get("type") in ("invoice", "cancellation invoice")),
+                        key=_doc_order):
+            if d["type"] == "invoice":
+                valid.append(d)
+            elif valid:
+                valid.pop()
+        return valid
 
     @property
     def cancellations(self):
@@ -1466,11 +1473,15 @@ class S4T:
 
     def _fetch_status(self, status):
         c = self.cfg
-        flt = (f'<mandator_id filter_method="=" filter_value="{int(c["s4t_mandator"] or 1)}"/>'
-               f'<order_status_id filter_method="=" filter_value="{status}"/>')
+        flt = f'<order_status_id filter_method="=" filter_value="{status}"/>'
         if c["s4t_tag"].strip():  # Filter erwartet den Namen des Kennzeichens, nicht die ID
             flt += (f'<order_tags filter_method="IN"><filter_values><filter_value>{xml_escape(c["s4t_tag"].strip())}'
                     '</filter_value></filter_values></order_tags>')
+        return self.fetch_filtered(flt)
+
+    def fetch_filtered(self, flt, progress=None):
+        """Alle Aufträge zu einem Filter (seitenweise, 100 je Seite). flt ohne Mandant, der wird ergänzt."""
+        flt = f'<mandator_id filter_method="=" filter_value="{int(self.cfg["s4t_mandator"] or 1)}"/>' + flt
         found_all, page = [], 1
         while True:
             resp = self._call("fetchOrders", f'<request method="fetchOrders" version="1.0.0"><filter>{flt}</filter>'
@@ -1479,6 +1490,8 @@ class S4T:
             found = resp.findall("order")
             found_all += found
             pages = int(resp.findtext("report/total_number_of_pages") or 1)
+            if progress:
+                progress(page, pages)
             if page >= pages or not found:
                 return found_all
             page += 1
@@ -1639,6 +1652,127 @@ def s4t_order(x, default_weight):
     _set_weight(o, grams / 1000 if grams else None, default_weight)
     o.hints.insert(0, "Aus Speed4Trade abgeholt" + (f", eBay-Bestellung {o.ebay}" if o.ebay else ""))
     return o
+
+
+# --------------------------------------------------------------------------- Alle Aufträge aus Speed4Trade
+
+S4T_STATUS_DE = {130: "Bezahlt, Versand offen", 140: "Versendet", 240: "Bezahlt, abgeschlossen", 330: "Abgeholt",
+                 990: "Storniert", 995: "Rückstand"}
+ALL_DAYS = 90                      # abgeschlossene Aufträge so weit zurück; ältere über die Suche (Enter)
+ALL_PATH = os.path.join(APP_DIR, "s4t_alle_auftraege.json")   # nur lokal (Kundendaten), jederzeit neu abrufbar
+
+
+def _s4t_time(when: dt.datetime):
+    return when.astimezone().isoformat(timespec="seconds")
+
+
+def s4t_record(x):
+    """fetchOrders-<order> für die Ansicht „Alle Aufträge“: Auftrag des Tools plus Status, Kanal und Pakete."""
+    t = lambda tag: (x.findtext(tag) or "").strip()
+    o = s4t_order(x, 0)
+    o.hints = []
+    sid = int(t("order_status/order_status_id") or 0)
+    if sid in (130, 995) or (sid == 240 and s4t_shop_open(x)):
+        group = "Offen"
+    elif sid == 990:
+        group = "Storniert"
+    else:
+        group = "Abgeschlossen"
+    packets = [{"tracking": (p.findtext("tracking_number") or "").strip(),
+                "carrier": (p.findtext("shipping_provider/shipping_provider_name") or "").strip(),
+                "date": (p.findtext("shipping_date") or "")[:16]} for p in x.findall("packets/packet")]
+    return {"id": t("order_id"), "ref": o.ref, "status_id": sid,
+            "status": S4T_STATUS_DE.get(sid, t("order_status/order_status_identifier") or str(sid)),
+            "group": group, "date": t("order_date")[:16], "changed": t("last_changed_at"),
+            "channel": t("sub_channel/sub_channel_identifier"), "account": t("account/account_identifier"),
+            "payment": t("payment_method/payment_method_identifier"),
+            "shipping": _num(t("shipping_charge")) or 0.0, "pickup": s4t_pickup(x),
+            "packets": [p for p in packets if p["tracking"] or p["date"]], "order": shared_data(o)}
+
+
+def record_order(rec):
+    """Auftrag des Tools aus einem Datensatz der Ansicht (für Rechnung, Retoure, neue Sendung)."""
+    o = Order.from_dict(rec["order"])
+    o.s4t_id = rec["id"]
+    return o
+
+
+class S4TOrderCache:
+    """Lokaler Stand aller Speed4Trade-Aufträge der letzten ALL_DAYS Tage. Erster Abruf über das Auftragsdatum,
+    danach nur geänderte Aufträge (last_changed) – Dokumente werden für geänderte und offene Aufträge nachgelesen."""
+
+    def __init__(self, path=None):
+        self.path = path or ALL_PATH
+        self.records, self.synced = {}, ""
+
+    def load(self):
+        try:
+            d = json.load(open(self.path, encoding="utf-8"))
+            self.records, self.synced = d.get("records", {}), d.get("synced", "")
+        except (OSError, ValueError):
+            self.records, self.synced = {}, ""
+        return self
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"synced": self.synced, "records": self.records}, f, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+    def sync(self, s4t, progress=lambda text: None):
+        """Mit Speed4Trade abgleichen. Rückgabe: Anzahl neuer/geänderter Aufträge."""
+        now = dt.datetime.now()
+        since = None
+        try:
+            since = dt.datetime.fromisoformat(self.synced) if self.synced else None
+        except ValueError:
+            pass
+        if since is None or not self.records or now - since > dt.timedelta(days=7):
+            progress("Hole alle Aufträge der letzten 90 Tage aus Speed4Trade…")
+            flt = f'<order_date from_date="{_s4t_time(now - dt.timedelta(days=ALL_DAYS))}" allow_null="false"/>'
+            full = True
+        else:
+            progress("Gleiche mit Speed4Trade ab…")
+            flt = f'<last_changed from_date="{_s4t_time(since - dt.timedelta(minutes=15))}"/>'
+            full = False
+        found = s4t.fetch_filtered(flt, lambda p, n: progress(f"Hole Aufträge aus Speed4Trade… Seite {p} von {n}"))
+        fresh = {}
+        for x in found:
+            try:
+                rec = s4t_record(x)
+            except Exception:
+                continue  # einzelner unlesbarer Auftrag soll die Ansicht nicht verhindern
+            old = self.records.get(rec["id"])
+            if old:
+                rec["order"]["docs"] = old["order"].get("docs", [])
+            fresh[rec["id"]] = rec
+        records = {} if full else dict(self.records)
+        records.update(fresh)
+        limit = (now - dt.timedelta(days=ALL_DAYS)).isoformat(timespec="minutes")
+        records = {k: r for k, r in records.items() if r["date"] >= limit or r["group"] == "Offen"}
+        ids = sorted(set(fresh) | {k for k, r in records.items() if r["group"] == "Offen"})
+        if ids:
+            progress(f"Lese Dokumente zu {len(ids)} Aufträgen…")
+            docs = s4t.documents(ids)
+            for k in ids:
+                if k in records:
+                    records[k]["order"]["docs"] = docs.get(k, [])
+        self.records, self.synced = records, now.isoformat(timespec="seconds")
+        self.save()
+        return len(fresh)
+
+    def lookup(self, s4t, number):
+        """Auftrag per Auftragsnummer direkt aus Speed4Trade (auch älter als ALL_DAYS); wird mit gespeichert."""
+        found = s4t.fetch_filtered(f'<order_number filter_method="=" filter_value="{xml_escape(number)}"/>')
+        recs = [s4t_record(x) for x in found]
+        if recs:
+            docs = s4t.documents([r["id"] for r in recs])
+            for r in recs:
+                r["order"]["docs"] = docs.get(r["id"], [])
+                self.records[r["id"]] = r
+            self.save()
+        return recs
 
 
 # --------------------------------------------------------------------------- Direkter Druck (ohne PDF-Programm)
@@ -3274,6 +3408,9 @@ class App(tk.Tk):
         self.btn_send.pack(side="right", padx=(0, 6))
         tk.Frame(bar, bg=C["steel_line"], width=1).pack(side="right", fill="y", padx=10, pady=4)
         FlatButton(bar, "Sendungsverfolgung", self.tracking, "bar").pack(side="right")
+        self.btn_all = FlatButton(bar, "Alle Aufträge", self.all_orders, "bar")
+        self.btn_all.pack(side="right", padx=(0, 6))
+        Tooltip(self.btn_all, "Alle Speed4Trade-Aufträge der letzten 90 Tage – jeder Status, mit Rechnungen")
 
         # Tastenkürzel im Hauptfenster (Dialoge haben eigene)
         self.bind("<Control-Return>", lambda e: self.send_selected())
@@ -4404,6 +4541,19 @@ class App(tk.Tk):
             win.focus_set()
             return
         self._track_win = TrackingWindow(self, self.cfg)
+
+    def all_orders(self):
+        """Fenster mit allen Speed4Trade-Aufträgen (jeder Status); nur einmal offen."""
+        if not self.cfg.s4t_ready:
+            messagebox.showinfo(APP_NAME, "Die Speed4Trade-Anbindung ist noch nicht eingerichtet.")
+            return
+        win = getattr(self, "_all_win", None)
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            win.focus_set()
+            return
+        self._all_win = OrdersWindow(self, self.cfg)
 
     def send_one(self, o):
         """„Senden“ direkt am Auftrag (Spalte in der Liste oder Knopf im Detailbereich)."""
@@ -7330,6 +7480,315 @@ class TrackingWindow(tk.Toplevel):
 
     def return_from(self):
         self.new_from("return")
+
+
+ALL_FILTERS = ["Alle", "Offen", "Abgeschlossen", "Storniert", "Rechnung"]
+ALL_TABS = {"Alle": "Alle", "Offen": "Offen", "Abgeschlossen": "Versendet / abgeschlossen", "Storniert": "Storniert",
+            "Rechnung": "Mit Rechnung"}
+ALL_COLS = [("date", "Datum", 115), ("ref", "Auftrag", 70), ("status", "Status", 150), ("name", "Kunde", 180),
+            ("city", "Ort", 140), ("channel", "Kanal", 120), ("items", "Artikel", 220), ("value", "Wert €", 75),
+            ("tracking", "Sendungsnummer", 170)]
+
+
+class OrdersWindow(tk.Toplevel):
+    """Alle Speed4Trade-Aufträge der letzten 90 Tage in jedem Status – zum Nachschlagen, für Rechnungen,
+    Retouren und Nachlieferungen. Die Versand-Arbeitsliste im Hauptfenster bleibt davon unberührt."""
+
+    REFRESH_MS = 5 * 60 * 1000
+
+    def __init__(self, master, cfg: Config):
+        super().__init__(master)
+        self.cfg, self.q, self.running = cfg, queue.Queue(), False
+        self.cache = S4TOrderCache().load()
+        self.title(f"Alle Aufträge – {APP_NAME}")
+        self.minsize(980, 520)
+
+        top = tk.Frame(self, bg=C["hall"], padx=14, pady=10)
+        top.pack(fill="x")
+        box = tk.Frame(top, bg=C["paper"], highlightthickness=1, highlightbackground=C["line_strong"],
+                       highlightcolor=C["focus"])
+        box.pack(side="left")
+        tk.Label(box, text="⌕", bg=C["paper"], fg=C["muted"], font=(F["body"][0], 13)).pack(side="left", padx=(8, 2))
+        self.search = tk.StringVar()
+        e = tk.Entry(box, textvariable=self.search, width=34, relief="flat", bd=0, bg=C["paper"], font=F["body_l"])
+        e.pack(side="left", ipady=5, padx=(0, 8))
+        e.bind("<Escape>", lambda ev: self.search.set(""))
+        e.bind("<Return>", lambda ev: self.lookup())
+        Tooltip(e, "Auftrag, Name, Ort, Artikel, Sendungs-, eBay- oder Rechnungsnummer. "
+                   "Enter mit einer Auftragsnummer sucht auch ältere Aufträge in Speed4Trade.")
+        self.search.trace_add("write", lambda *a: self._fill())
+        self.btn_refresh = FlatButton(top, "Aktualisieren", self.reload, "primary")
+        self.btn_refresh.pack(side="right")
+        self.info_label = tk.Label(top, text="", bg=C["hall"], fg=C["muted"], font=F["small"])
+        self.info_label.pack(side="right", padx=(0, 12))
+
+        self.filter = tk.StringVar(value="Alle")
+        self.tabs = FilterTabs(self, self.filter, self._fill, ALL_FILTERS, ALL_TABS)
+        self.tabs.pack(fill="x", padx=14)
+
+        frm = tk.Frame(self, bg=C["line"], padx=1, pady=1)
+        frm.pack(fill="both", expand=True, padx=14, pady=(6, 0))
+        self.tree = ttk.Treeview(frm, columns=[c[0] for c in ALL_COLS], show="headings", selectmode="browse")
+        for key, title, w in ALL_COLS:
+            self.tree.heading(key, text=title, anchor="e" if key == "value" else "w")
+            self.tree.column(key, width=w, minwidth=40, stretch=key in ("name", "items"),
+                             anchor="e" if key == "value" else "w")
+        ys = ttk.Scrollbar(frm, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ys.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        frm.rowconfigure(0, weight=1)
+        frm.columnconfigure(0, weight=1)
+        self.tree.tag_configure("Offen", background=C["amber_bg"], foreground=C["amber_ink"])
+        self.tree.tag_configure("Storniert", foreground=C["muted"])
+        self.tree.bind("<<TreeviewSelect>>", lambda ev: self._show_details())
+        self.tree.bind("<Button-3>", self._context_menu)
+
+        det = tk.Frame(self, bg=C["paper"], highlightthickness=1, highlightbackground=C["line"])
+        det.pack(side="bottom", fill="x", padx=14, pady=12, before=frm)
+        acts = tk.Frame(det, bg=C["paper"], padx=14, pady=12)
+        acts.pack(side="right", fill="y")
+        tk.Frame(det, bg=C["line"], width=1).pack(side="right", fill="y", pady=12)
+        self.btn_inv_print = FlatButton(acts, "Rechnung drucken", self.print_invoice, "bar")
+        self.btn_inv_mail = FlatButton(acts, "Rechnung per Mail…", self.mail_invoice, "bar")
+        self.btn_dhl = FlatButton(acts, "Bei DHL öffnen ↗", self.open_dhl, "bar")
+        self.btn_new = FlatButton(acts, "Neue Sendung daraus…", self.new_from, "bar")
+        self.btn_return = FlatButton(acts, "Retourenlabel…", self.return_from, "bar")
+        self.actions = (self.btn_inv_print, self.btn_inv_mail, self.btn_dhl, self.btn_new, self.btn_return)
+        for k, b in enumerate(self.actions):
+            b.configure(anchor="w")
+            b.pack(fill="x", pady=(0 if k == 0 else 6, 0))
+        body = tk.Frame(det, bg=C["paper"])
+        body.pack(side="left", fill="both", expand=True)
+        head = tk.Frame(body, bg=C["paper"], padx=16, pady=10)
+        head.pack(fill="x")
+        self.det_title = tk.Label(head, text="Auftrag", bg=C["paper"], fg=C["ink"], font=F["section"],
+                                  anchor="w", justify="left")
+        self.det_title.pack(side="left", fill="x", expand=True)
+        head.bind("<Configure>", lambda e: self.det_title.configure(wraplength=max(200, e.width - 32)))
+        self.details = tk.Text(body, height=9, relief="flat", bd=0, bg=C["paper"], font=F["body"], padx=16,
+                               wrap="word", cursor="arrow")
+        self.details.pack(fill="both", expand=True, pady=(0, 10))
+        self.details.tag_configure("label", foreground=C["muted"])
+        self.details.tag_configure("muted", foreground=C["muted"])
+        self.details.tag_configure("warn", foreground=C["amber_ink"])
+        self.details.configure(state="disabled")
+
+        self.bind("<Escape>", lambda ev: self.destroy())
+        center_over(self, master, (1240, 760))
+        self._fill()
+        self.after(100, self._poll)
+        self.reload()
+        self.after(self.REFRESH_MS, self._auto)
+
+    # ----- Daten
+    def _auto(self):
+        if not self.winfo_exists():
+            return
+        self.reload(quiet=True)
+        self.after(self.REFRESH_MS, self._auto)
+
+    def reload(self, quiet=False):
+        if self.running:
+            return
+        self.running = True
+        self.btn_refresh.state(["disabled"])
+
+        def run():
+            try:
+                n = self.cache.sync(S4T(self.cfg), lambda text: self.q.put(("progress", text)))
+                self.q.put(("done", n))
+            except Exception as e:
+                self.q.put(("error", (e, quiet)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def lookup(self):
+        """Enter im Suchfeld: Auftragsnummer, die nicht in der Liste steht, direkt in Speed4Trade suchen."""
+        text = self.search.get().strip()
+        if not text.isdigit() or self.tree.get_children() or self.running:
+            return
+        self.running = True
+        self.info_label.configure(text=f"Suche Auftrag {text} in Speed4Trade…")
+
+        def run():
+            try:
+                self.q.put(("lookup", (text, self.cache.lookup(S4T(self.cfg), text))))
+            except Exception as e:
+                self.q.put(("error", (e, False)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "progress":
+                    self.info_label.configure(text=val)
+                    continue
+                self.running = False
+                self.btn_refresh.state(["!disabled"])
+                stamp = dt.datetime.now().strftime("%H:%M")
+                if kind == "done":
+                    self.info_label.configure(text=f"Stand {stamp} – {len(self.cache.records)} Aufträge"
+                                              + (f", {val} neu/geändert" if val else ""))
+                    self._fill()
+                elif kind == "lookup":
+                    number, recs = val
+                    self.info_label.configure(text=f"Auftrag {number} aus Speed4Trade geladen" if recs
+                                              else f"Auftrag {number} gibt es in Speed4Trade nicht")
+                    self._fill()
+                else:
+                    err, quiet = val
+                    self.info_label.configure(text=f"Abgleich {stamp} fehlgeschlagen")
+                    if not quiet:
+                        messagebox.showerror(APP_NAME, f"Speed4Trade-Abruf fehlgeschlagen:\n\n{err}", parent=self)
+        except queue.Empty:
+            pass
+        self.after(150, self._poll)
+
+    # ----- Anzeige
+    @staticmethod
+    def _haystack(r):
+        o = r["order"]
+        parts = [r["ref"], r["status"], r["channel"], r["account"], o.get("name", ""), o.get("company", ""),
+                 o.get("city", ""), o.get("zip", ""), o.get("email", ""), o.get("ebay", "")]
+        parts += [i.get("sku", "") + " " + i.get("name", "") for i in o.get("items", [])]
+        parts += [p["tracking"] for p in r["packets"]]
+        parts += [d.get("number", "") for d in o.get("docs", [])]
+        return " ".join(parts).lower()
+
+    def _fill(self):
+        keep = self.tree.focus()
+        words = self.search.get().lower().split()
+        counts = dict.fromkeys(ALL_FILTERS, 0)
+        rows = []
+        for r in sorted(self.cache.records.values(), key=lambda r: (r["date"], r["ref"]), reverse=True):
+            if words and not all(w in self._haystack(r) for w in words):
+                continue
+            has_inv = bool(record_order(r).invoices)
+            counts["Alle"] += 1
+            counts[r["group"]] += 1
+            counts["Rechnung"] += has_inv
+            f = self.filter.get()
+            if f == "Alle" or f == r["group"] or (f == "Rechnung" and has_inv):
+                rows.append(r)
+        self.tabs.update_counts(counts)
+        self.tree.delete(*self.tree.get_children())
+        for r in rows:
+            o = r["order"]
+            items = ", ".join(f'{i["qty"]:g}× {i["sku"] or i["name"][:30]}' for i in o.get("items", []))
+            value = sum(i["price"] * i["qty"] for i in o.get("items", []) + o.get("discounts", []))
+            date = r["date"]
+            self.tree.insert("", "end", iid=r["id"], tags=(r["group"],), values=(
+                f"{date[8:10]}.{date[5:7]}.{date[:4]} {date[11:16]}" if len(date) >= 16 else date, r["ref"],
+                r["status"], o.get("name") or o.get("company", ""), f'{o.get("zip", "")} {o.get("city", "")}'.strip(),
+                r["channel"], items, f"{value:.2f}".replace(".", ","),
+                ", ".join(p["tracking"] for p in r["packets"] if p["tracking"])))
+        if keep and self.tree.exists(keep):
+            self.tree.focus(keep)
+            self.tree.selection_set(keep)
+        elif len(rows) == 1:
+            self.tree.focus(rows[0]["id"])
+            self.tree.selection_set(rows[0]["id"])
+        self._show_details()
+
+    def _current(self):
+        iid = self.tree.focus()
+        return self.cache.records.get(iid) if iid else None
+
+    def _show_details(self):
+        r = self._current()
+        t = self.details
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        if not r:
+            self.det_title.configure(text="Auftrag")
+            t.insert("end", "Auftrag in der Liste auswählen. Ältere Aufträge: Auftragsnummer eingeben und Enter.",
+                     ("muted",))
+        else:
+            o = record_order(r)
+            self.det_title.configure(text=f"Auftrag {r['ref']} – {r['status']}"
+                                          + (f" · {r['channel']}" if r["channel"] else ""))
+
+            def line(label, value, tag=()):
+                if value:
+                    t.insert("end", f"{label:<14}", ("label",))
+                    t.insert("end", value + "\n", tag)
+            line("Kunde", ", ".join(x for x in (o.company, o.name) if x))
+            line("Adresse", ", ".join(x for x in (f"{o.street} {o.house}".strip(), o.addr2,
+                                                   f"{o.country}-{o.zip} {o.city}") if x.strip()))
+            line("E-Mail", o.email)
+            line("Bestellt", r["date"].replace("T", " ") + (f" · eBay {o.ebay}" if o.ebay else "")
+                 + (f" · {r['account']}" if r["account"] else ""))
+            line("Artikel", "; ".join(f'{i["qty"]:g}× {i["sku"]} {i["name"]}'.strip() for i in o.items))
+            line("Pakete", "; ".join(f'{p["carrier"]} {p["tracking"]} ({p["date"].replace("T", " ")})'.strip()
+                                     for p in r["packets"]))
+            line("Rechnung", ", ".join(d["number"] or d["name"] for d in o.invoices))
+            if o.invoice_cancelled:
+                line("Storno", ", ".join(d["number"] or d["name"] for d in o.cancellations), ("warn",))
+            if r.get("pickup"):
+                line("Hinweis", "Selbstabholung", ("warn",))
+        t.configure(state="disabled")
+        has = bool(r)
+        inv = has and bool(record_order(r).invoices)
+        track = has and any(p["tracking"] for p in r["packets"])
+        for b, on in ((self.btn_inv_print, inv), (self.btn_inv_mail, inv), (self.btn_dhl, track),
+                      (self.btn_new, has), (self.btn_return, has)):
+            b.state(["!disabled"] if on else ["disabled"])
+
+    def _context_menu(self, e):
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return
+        self.tree.focus(iid)
+        self.tree.selection_set(iid)
+        r = self._current()
+        inv = "normal" if record_order(r).invoices else "disabled"
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Rechnung drucken", command=self.print_invoice, state=inv)
+        m.add_command(label="Rechnung per Mail…", command=self.mail_invoice, state=inv)
+        m.add_separator()
+        m.add_command(label="Bei DHL öffnen", command=self.open_dhl,
+                      state="normal" if any(p["tracking"] for p in r["packets"]) else "disabled")
+        m.add_command(label="Auftragsnummer kopieren", command=lambda: self._copy(r["ref"]))
+        m.add_separator()
+        m.add_command(label="Neue Sendung daraus…", command=self.new_from)
+        m.add_command(label="Retourenlabel erstellen…", command=self.return_from)
+        m.tk_popup(e.x_root, e.y_root)
+
+    # ----- Aktionen
+    def _copy(self, text):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.info_label.configure(text=f"{text} kopiert")
+
+    def print_invoice(self):
+        r = self._current()
+        if r:
+            self.master.print_invoices([record_order(r)])
+
+    def mail_invoice(self):
+        r = self._current()
+        if r:
+            self.master.mail_invoices([record_order(r)])
+
+    def open_dhl(self):
+        r = self._current()
+        nums = [p["tracking"] for p in r["packets"] if p["tracking"]] if r else []
+        if nums:
+            import webbrowser
+            webbrowser.open(DHL_TRACK_PAGE.format(urllib.parse.quote(nums[0])))
+
+    def new_from(self):
+        r = self._current()
+        if r:
+            self.master.new_shipment(record_order(r), parent=self)
+
+    def return_from(self):
+        r = self._current()
+        if r:
+            self.master.create_return(record_order(r), parent=self)
 
 
 def selftest(path):
