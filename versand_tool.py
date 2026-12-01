@@ -1403,6 +1403,7 @@ class S4T:
         self.pin = cfg["s4t_cert_sha256"].strip().upper()
         self.auth = "Basic " + base64.b64encode(f'{cfg["s4t_user"]}:{cfg.s4t_password}'.encode()).decode()
         self.pickups = set()  # Auftragsnummern der übersprungenen Selbstabholer (letztes fetch_orders)
+        self.tracked = {}     # offene Aufträge, an denen in S4T schon Sendungsnummern stehen: {Auftrag: Nummern}
 
     def _call(self, method, request_xml):
         param = S4T_PARAM.get(method, "requestData")
@@ -1457,7 +1458,7 @@ class S4T:
         übersprungen (kein Versand, Abholung und Status pflegt das Team in CONNECT)."""
         main, *extra = s4t_statuses(self.cfg)
         orders, seen = [], set()
-        self.pickups = set()
+        self.pickups, self.tracked = set(), {}
         for status in (main, *extra):
             for x in self._fetch_status(status):
                 if x.findtext("order_id") in seen:
@@ -1469,7 +1470,28 @@ class S4T:
                     continue
                 seen.add(x.findtext("order_id"))
                 orders.append(s4t_order(x, default_weight))
+                tracks = [t for t in dict.fromkeys((e.text or "").strip() for e in x.iter("tracking_number")) if t]
+                if tracks:
+                    self.tracked[orders[-1].ref] = ", ".join(tracks)
         return orders
+
+    def reship_reset(self, orders, done_refs):
+        """Aufträge, die das Tool mit Sendungsnummer erledigt hat, die Speed4Trade aber wieder auf offen gesetzt hat
+        (eBay-Abgleich in S4T überschreibt den Status mit einem älteren Stand), erneut als versendet melden –
+        nur den Status, die Sendungsnummern stehen schon am Auftrag. Rückgabe: (übrige Aufträge, gemeldet, Fehler)."""
+        fixed, errors = [], []
+        for o in orders:
+            if o.ref not in done_refs or not self.tracked.get(o.ref) or not o.s4t_id:
+                continue
+            o.tracking = self.tracked[o.ref]
+            if "," not in o.tracking:
+                o.parcel_id = DHL_PREFIX + o.tracking
+            try:
+                self.report_shipped(o)
+                fixed.append(o)
+            except Exception as e:
+                errors.append(f"{o.ref}: {e}")
+        return [o for o in orders if o not in fixed], fixed, errors
 
     def _fetch_status(self, status):
         c = self.cfg
@@ -4055,7 +4077,8 @@ class App(tk.Tk):
             try:
                 s4t = S4T(self.cfg)
                 orders, docs, doc_err = s4t.fetch_with_documents(_num(self.cfg["default_weight_kg"]) or 2.01)
-                self.q.put(("s4t", (orders, s4t.pickups, docs, doc_err)))
+                orders, fixed, errs = s4t.reship_reset(orders, self._reship_refs())
+                self.q.put(("s4t", (orders, s4t.pickups, docs, doc_err, fixed, errs)))
             except Exception as e:
                 self.q.put(("s4t", e))
         threading.Thread(target=run, daemon=True).start()
@@ -4070,7 +4093,8 @@ class App(tk.Tk):
             self._update_status("Abholen aus Speed4Trade fehlgeschlagen.")
             messagebox.showerror(APP_NAME, f"Abholen aus Speed4Trade fehlgeschlagen:\n\n{result}")
             return
-        result, pickups, docs, doc_err = result
+        result, pickups, docs, doc_err, fixed, errs = result
+        self._log_reshipped(fixed, errs)
         removed = self._prune_s4t({o.ref for o in result}, pickups)
         self._apply_docs(docs, doc_err)
         if not result:
@@ -4093,7 +4117,8 @@ class App(tk.Tk):
                 try:
                     s4t = S4T(self.cfg)
                     orders, docs, doc_err = s4t.fetch_with_documents(_num(self.cfg["default_weight_kg"]) or 2.01)
-                    self.q.put(("s4t_auto", (orders, s4t.pickups, docs, doc_err)))
+                    orders, fixed, errs = s4t.reship_reset(orders, self._reship_refs())
+                    self.q.put(("s4t_auto", (orders, s4t.pickups, docs, doc_err, fixed, errs)))
                 except Exception as e:
                     self.q.put(("s4t_auto", e))
             threading.Thread(target=run, daemon=True).start()
@@ -4107,13 +4132,15 @@ class App(tk.Tk):
             return
         if self.busy:
             return  # während Senden/Drucken nichts umbauen – nächster Durchlauf in 5 Minuten
-        result, pickups, docs, doc_err = result
+        result, pickups, docs, doc_err, fixed, errs = result
+        self._log_reshipped(fixed, errs)
         added = self._add_orders(result, "Speed4Trade", "Speed4Trade-Abgleich", quiet=True)
         removed = self._prune_s4t({o.ref for o in result}, pickups)
         self._apply_docs(docs, doc_err)
         n_inv = sum(bool(o.invoices) for o in self.orders if not o.done)
         self._update_status(f"Speed4Trade abgeglichen {when}: {added} neu, {removed} entfernt, "
                             f"{len(result)} offen, {n_inv} mit Rechnung."
+                            + (f" {len(fixed)} zurückgesetzte erneut als versendet gemeldet." if fixed else "")
                             + (f" Dokumente nicht abrufbar: {doc_err}" if doc_err else ""))
 
     def _apply_docs(self, docs, error=""):
@@ -4212,6 +4239,16 @@ class App(tk.Tk):
         if not quiet:
             messagebox.showinfo(APP_NAME, f"{title}:\n\n• " + "\n• ".join(parts))
         return len(added)
+
+    def _reship_refs(self):
+        """Vom Tool erledigte Aufträge mit Sendungsnummer (ohne die erledigten ohne Sendungsnummer, s. reopen)."""
+        return {r for r in list(self.completed) if r not in self.reopen}
+
+    def _log_reshipped(self, fixed, errors):
+        for o in fixed:
+            append_log(o, "Status in Speed4Trade auf offen zurückgesetzt, erneut als versendet gemeldet")
+        for e in errors:
+            merke(f"Zurückgesetzten Auftrag nicht erneut melden können – {e}")
 
     def _reopen_s4t(self, new):
         """Aufträge, die der Abgleich entfernt hat, weil sie in Speed4Trade nicht mehr offen waren, wieder
@@ -7485,9 +7522,9 @@ class TrackingWindow(tk.Toplevel):
 ALL_FILTERS = ["Alle", "Offen", "Abgeschlossen", "Storniert", "Rechnung"]
 ALL_TABS = {"Alle": "Alle", "Offen": "Offen", "Abgeschlossen": "Versendet / abgeschlossen", "Storniert": "Storniert",
             "Rechnung": "Mit Rechnung"}
-ALL_COLS = [("date", "Datum", 115), ("ref", "Auftrag", 70), ("status", "Status", 150), ("name", "Kunde", 180),
-            ("city", "Ort", 140), ("channel", "Kanal", 120), ("items", "Artikel", 220), ("value", "Wert €", 75),
-            ("tracking", "Sendungsnummer", 170)]
+ALL_COLS = [("date", "Datum", 110), ("ref", "Auftrag", 65), ("status", "Status", 140), ("name", "Kunde", 160),
+            ("tracking", "Sendungsnummer", 160), ("city", "Ort", 130), ("channel", "Kanal", 100),
+            ("value", "Wert €", 70), ("items", "Artikel", 200)]
 
 
 class OrdersWindow(tk.Toplevel):
@@ -7534,9 +7571,11 @@ class OrdersWindow(tk.Toplevel):
             self.tree.column(key, width=w, minwidth=40, stretch=key in ("name", "items"),
                              anchor="e" if key == "value" else "w")
         ys = ttk.Scrollbar(frm, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=ys.set)
+        xs = ttk.Scrollbar(frm, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
         frm.rowconfigure(0, weight=1)
         frm.columnconfigure(0, weight=1)
         self.tree.tag_configure("Offen", background=C["amber_bg"], foreground=C["amber_ink"])
@@ -7682,9 +7721,10 @@ class OrdersWindow(tk.Toplevel):
             date = r["date"]
             self.tree.insert("", "end", iid=r["id"], tags=(r["group"],), values=(
                 f"{date[8:10]}.{date[5:7]}.{date[:4]} {date[11:16]}" if len(date) >= 16 else date, r["ref"],
-                r["status"], o.get("name") or o.get("company", ""), f'{o.get("zip", "")} {o.get("city", "")}'.strip(),
-                r["channel"], items, f"{value:.2f}".replace(".", ","),
-                ", ".join(p["tracking"] for p in r["packets"] if p["tracking"])))
+                r["status"], o.get("name") or o.get("company", ""),
+                ", ".join(p["tracking"] for p in r["packets"] if p["tracking"]),
+                f'{o.get("zip", "")} {o.get("city", "")}'.strip(), r["channel"], f"{value:.2f}".replace(".", ","),
+                items))
         if keep and self.tree.exists(keep):
             self.tree.focus(keep)
             self.tree.selection_set(keep)
