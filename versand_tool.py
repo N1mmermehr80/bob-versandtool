@@ -76,7 +76,7 @@ threading.excepthook = lambda a: merke(f"Fehler im Hintergrund: {a.exc_value!r}"
 DONE_STATES = ("Label erstellt", "bereits vorhanden", "manuell versendet", "teilweise")
 FILTERS = ["Alle", "Offen", "Bitte prüfen", "Nicht sendbar / Fehler", "Ausgewählt", "Rechnung liegt vor", "Versendet",
            "Label ungedruckt", "Nicht exportiert"]
-FILTER_TABS = {"Alle": "Alle", "Offen": "Offen", "Bitte prüfen": "Prüfen", "Nicht sendbar / Fehler": "Fehler",
+FILTER_TABS = {"Alle": "Ganze Liste", "Offen": "Offen", "Bitte prüfen": "Prüfen", "Nicht sendbar / Fehler": "Fehler",
                "Ausgewählt": "Ausgewählt", "Rechnung liegt vor": "Rechnung", "Versendet": "Versendet",
                "Label ungedruckt": "Ungedruckt", "Nicht exportiert": "Nicht exportiert"}
 API_BASE = "https://panel.sendcloud.sc/api/v3"
