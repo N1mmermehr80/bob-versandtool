@@ -3182,6 +3182,215 @@ def mail_fallback(to, subject, body, files):
     subprocess.Popen(["explorer", "/select,", os.path.normpath(files[0])])
 
 
+# --------------------------------------------------------------------------- Scan abgleichen
+# Gescannte, ausgedruckte Aufträge (PDF) einlesen und die Namen in der Arbeitsliste anhaken. Text kommt aus der
+# Textebene des PDFs (viele Scanner legen sie an), sonst aus der Texterkennung von Windows (Windows.Media.Ocr,
+# über PowerShell, ohne Zusatzprogramme).
+
+OCR_PS = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+function Await($op, [Type]$type) {
+  $t = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); [void]$t.Wait(-1); $t.Result }
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('de-DE'))
+if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+if (-not $engine) { [Console]::Error.WriteLine('KEINE_OCR'); exit 3 }
+$pages = New-Object System.Collections.Generic.List[string]
+foreach ($p in [IO.File]::ReadAllLines($env:BOB_OCR_LIST, [Text.Encoding]::UTF8)) {
+  if (-not $p) { continue }
+  $f = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])
+  $s = Await ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+  $d = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $b = Await ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  $r = Await ($engine.RecognizeAsync($b)) ([Windows.Media.Ocr.OcrResult])
+  $pages.Add((($r.Lines | ForEach-Object { $_.Text }) -join "`n"))
+  $b.Dispose(); $s.Dispose()
+}
+[IO.File]::WriteAllText($env:BOB_OCR_OUT, ($pages -join "`f"), (New-Object System.Text.UTF8Encoding $false))
+"""
+OCR_MAX_PX = 2500  # Windows.Media.Ocr lehnt größere Bilder ab (OcrEngine.MaxImageDimension)
+
+
+def _png_rgb(w, h, rows):
+    """Einfaches RGB-PNG ohne Bildbibliothek (rows: Bytes je Zeile, 3 Byte pro Pixel)."""
+    import zlib
+    import struct
+
+    def chunk(t, data):
+        return struct.pack(">I", len(data)) + t + data + struct.pack(">I", zlib.crc32(t + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + r for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+
+
+def _page_png(page):
+    """PDF-Seite (pypdfium2) als PNG in einer für die Texterkennung passenden Größe (~220 dpi bei A4)."""
+    w_pt, h_pt = page.get_size()
+    bm = page.render(scale=min(OCR_MAX_PX / max(w_pt, h_pt), 300 / 72))
+    try:
+        w, h, n, stride, buf = bm.width, bm.height, bm.n_channels, bm.stride, bytes(bm.buffer)
+        if n == 3:  # BGR – für die Texterkennung ist die Kanalreihenfolge egal
+            rows = [buf[y * stride:y * stride + w * 3] for y in range(h)]
+        else:  # Grau oder BGRx: ersten Kanal dreifach
+            rows = []
+            for y in range(h):
+                g = buf[y * stride:y * stride + w * n][::n]
+                rows.append(bytes(bytearray(len(g) * 3)) if not g else
+                            bytes(b for v in g for b in (v, v, v)))
+        return _png_rgb(w, h, rows)
+    finally:
+        bm.close()
+
+
+def ocr_images(paths):
+    """Texterkennung von Windows für PNG-Dateien; liefert den Text je Bild. Wirft OSError mit lesbarer Meldung."""
+    import subprocess
+    import tempfile
+    if os.name != "nt":
+        raise OSError("Die Texterkennung gibt es nur unter Windows.")
+    tmp = tempfile.mkdtemp(prefix="versandtool_ocr_")
+    lst, out = os.path.join(tmp, "liste.txt"), os.path.join(tmp, "text.txt")
+    try:
+        with open(lst, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(paths))
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+               base64.b64encode(OCR_PS.encode("utf-16-le")).decode()]
+        try:
+            r = subprocess.run(cmd, env={**os.environ, "BOB_OCR_LIST": lst, "BOB_OCR_OUT": out},
+                               capture_output=True, timeout=60 + 15 * len(paths),
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise OSError(f"Texterkennung nicht gestartet: {e}")
+        err = r.stderr.decode("utf-8", "replace").strip()
+        if r.returncode == 3 or "KEINE_OCR" in err:
+            raise OSError("Für Deutsch ist keine Windows-Texterkennung installiert. Nachinstallieren unter "
+                          "Einstellungen → Zeit und Sprache → Sprache → Deutsch → Optionen → Texterkennung "
+                          "(optisch), danach erneut versuchen.")
+        if r.returncode or not os.path.exists(out):
+            raise OSError("Texterkennung fehlgeschlagen: " + (err.splitlines()[0] if err else f"Code {r.returncode}"))
+        with open(out, encoding="utf-8") as fh:
+            return fh.read().split("\f")
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def scan_texts(path, progress=None):
+    """Text je Seite eines gescannten PDFs. Seiten mit Textebene direkt, die übrigen über die Texterkennung."""
+    import tempfile
+    from pypdf import PdfReader
+    texts = []
+    for p in PdfReader(path).pages:
+        try:
+            texts.append(p.extract_text() or "")
+        except Exception:
+            texts.append("")
+    need = [i for i, t in enumerate(texts) if len(re.findall(r"[^\W\d_]", t)) < 40]
+    if not need:
+        return texts, 0
+    import pypdfium2 as pdfium
+    tmp = tempfile.mkdtemp(prefix="versandtool_scan_")
+    try:
+        doc = pdfium.PdfDocument(path)
+        files = []
+        try:
+            for k, i in enumerate(need):
+                if progress:
+                    progress(f"Seite {i + 1} wird für die Texterkennung vorbereitet ({k + 1}/{len(need)})…")
+                page = doc[i]
+                fn = os.path.join(tmp, f"seite_{i + 1:03}.png")
+                with open(fn, "wb") as fh:
+                    fh.write(_page_png(page))
+                page.close()
+                files.append(fn)
+        finally:
+            doc.close()
+        if progress:
+            progress(f"Texterkennung läuft ({len(files)} Seiten)…")
+        for i, t in zip(need, ocr_images(files)):
+            texts[i] = t
+        return texts, len(need)
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+_NAME_SKIP = {"herr", "herrn", "frau", "dr", "prof", "familie", "fam", "und", "firma", "z", "hd", "zhd", "c", "o",
+              "gmbh", "co", "kg", "ag", "ug", "mbh", "ek", "ohg", "gbr", "haftungsbeschrankt", "inh", "e", "k", "v"}
+
+
+def _fold(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (s or "").lower().replace("ß", "ss"))
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def _name_keys(o):
+    """Suchschlüssel eines Auftrags: Name, sonst Firma – als Wortliste ohne Anreden und Rechtsformen."""
+    keys = []
+    for s in (o.name, o.company):
+        toks = [t for t in re.findall(r"[a-z0-9]+", _fold(s)) if t not in _NAME_SKIP and len(t) > 1]
+        # ein einzelnes kurzes Wort wäre zu ungenau (Treffer überall)
+        if toks and (len(toks) > 1 or len(toks[0]) >= 5) and toks not in keys:
+            keys.append(toks)
+    return keys
+
+
+def _key_score(key, lines):
+    """Wie gut passt ein Name auf eine Seite? Alle Wörter müssen in derselben Zeile vorkommen (über zwei Zeilen
+    gäbe es Fehltreffer wie „Hans Schmidt / Peter Weg“ → Peter Schmidt); Lesefehler der Texterkennung werden bei
+    längeren Wörtern toleriert, auch ein als „B“ gelesenes ß. 0 = kein Treffer, 1 = exakt."""
+    from difflib import SequenceMatcher
+    best = 0.0
+    for window in lines:
+        total = 0.0
+        for t in key:
+            r = 1.0 if t in window else 0.0
+            if not r and len(t) >= 4:
+                for w in window:
+                    if abs(len(w) - len(t)) <= 2:
+                        r = max(r, SequenceMatcher(None, t, w).ratio(),
+                                SequenceMatcher(None, t.replace("ss", "b"), w).ratio() if "ss" in t else 0)
+                r = r if r >= (0.8 if len(key) > 1 else 0.9) else 0.0
+            if not r:
+                break
+            total += r
+        else:
+            best = max(best, total / len(key))
+    return best
+
+
+def match_scan(texts, orders):
+    """Seiten den Aufträgen zuordnen. Liefert je Seite die passenden Aufträge als (Auftrag, Güte 0–1),
+    bester Treffer zuerst."""
+    keyed = [(o, _name_keys(o)) for o in orders]
+    result = []
+    for text in texts:
+        lines = [re.findall(r"[a-z0-9]+", _fold(l)) for l in text.splitlines()]
+        words = {w for l in lines for w in l}
+        hits = []
+        for o, keys in keyed:
+            if not any(k[0] in words or len(k[0]) >= 4 for k in keys):
+                continue
+            s = max((_key_score(k, lines) for k in keys), default=0.0)
+            if s:
+                hits.append((s, o))
+        top = max((s for s, _ in hits), default=0)
+        # bei einem exakten Treffer zählen unscharfe auf derselben Seite nicht
+        result.append([(o, s) for s, o in sorted(hits, key=lambda x: -x[0]) if s >= top - 0.05])
+    return result
+
+
 # --------------------------------------------------------------------------- Oberfläche
 
 COLS = [("send", "", 96), ("ref", "Auftrag", 70), ("name", "Name", 170), ("company", "Firma", 120),
@@ -3399,6 +3608,9 @@ class App(tk.Tk):
         self.btn_s4t.pack(side="left")
         self.btn_open = FlatButton(bar, "CSV importieren…", self.open_file, "bar")
         self.btn_open.pack(side="left", padx=(6, 0))
+        self.btn_scan = FlatButton(bar, "Scan abgleichen…", self.scan_match, "bar")
+        self.btn_scan.pack(side="left", padx=(6, 0))
+        Tooltip(self.btn_scan, "Gescannte, gedruckte Aufträge (PDF) einlesen – erkannte Namen werden angehakt")
         self.btn_new = FlatButton(bar, "Sendung erfassen…", self.new_shipment, "bar")
         self.btn_new.pack(side="left", padx=(6, 0))
         # Bearbeiten/Manuell/Löschen gibt es auch per Doppelklick, Rechtsklick und Entf – bei schmalem Fenster
@@ -4056,6 +4268,55 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Datei konnte nicht gelesen werden:\n{e}")
             return
         self._add_orders(new, path, f"Import aus {os.path.basename(path)}")
+
+    def scan_match(self):
+        """Gescannte Ausdrucke (PDF) einlesen und die Aufträge mit passendem Namen zum Senden anhaken."""
+        if self.busy:
+            return
+        if not self.orders:
+            messagebox.showinfo(APP_NAME, "Die Arbeitsliste ist leer – erst Aufträge abholen oder importieren.")
+            return
+        path = filedialog.askopenfilename(title="Gescannte Aufträge öffnen",
+                                          filetypes=[("PDF-Dateien", "*.pdf"), ("Alle Dateien", "*.*")])
+        if not path:
+            return
+        self.busy = True
+        self.btn_scan.state(["disabled"])
+        self.status.set(f"Lese {os.path.basename(path)}…")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(15)
+
+        def run():
+            try:
+                texts, ocr = scan_texts(path, lambda m: self.q.put(("progress_text", m)))
+                self.q.put(("scan", (path, texts, ocr)))
+            except Exception as e:
+                self.q.put(("scan", e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _scan_done(self, result):
+        self.busy = False
+        self.btn_scan.state(["!disabled"])
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=0)
+        if isinstance(result, Exception):
+            merke("Scan abgleichen fehlgeschlagen", str(result))
+            self._update_status()
+            messagebox.showerror(APP_NAME, f"Der Scan konnte nicht gelesen werden:\n{result}")
+            return
+        path, texts, ocr = result
+        pages = match_scan(texts, self.orders)
+        dlg = ScanDialog(self, os.path.basename(path), texts, pages, ocr)
+        if not dlg.result:
+            self._update_status()
+            return
+        for o in dlg.result:
+            if not o.selected:
+                o.selected = True
+                o.pick = self._next_pick()
+        self.refresh()
+        self.save_session()
+        self._update_status(f"Aus Scan angehakt: {len(dlg.result)}")
 
     def fetch_s4t(self):
         """Offene Aufträge (Status „bezahlt, Versand offen“) direkt aus Speed4Trade abholen."""
@@ -4780,6 +5041,8 @@ class App(tk.Tk):
                     self._print_finished(*val)
                 elif kind == "s4t":
                     self._s4t_fetched(val)
+                elif kind == "scan":
+                    self._scan_done(val)
                 elif kind == "s4t_auto":
                     self._s4t_auto(val)
                 elif kind == "update":
@@ -4811,6 +5074,8 @@ class App(tk.Tk):
                         if notify:
                             messagebox.showinfo(APP_NAME, f"Erfahrungswerte für {len(data)} Artikel geladen.\n"
                                                           f"{n} Aufträge der aktuellen Liste angepasst." + note)
+                elif kind == "progress_text":
+                    self.status.set(val)
                 elif kind == "progress":
                     self.progress.configure(value=val)
                     self._update_status()
@@ -6180,6 +6445,128 @@ class ManualDialog(tk.Toplevel):
                                                           "dann nicht im Export.", parent=self):
             return
         self.result = {"tracking": nums, "note": self.note.get().strip()}
+        self.destroy()
+
+
+class ScanDialog(tk.Toplevel):
+    """Ergebnis von „Scan abgleichen“: erkannte Aufträge prüfen und anhaken. result = Liste der Aufträge."""
+
+    def __init__(self, master, fname, texts, pages, ocr):
+        super().__init__(master)
+        self.result = None
+        self.title("Scan abgleichen")
+        self.transient(master)
+        self.icons = master.icons
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        # Aufträge sammeln: auf welchen Seiten erkannt, und war die Zuordnung eindeutig?
+        found, groups, fuzzy = {}, {}, set()
+        for n, hits in enumerate(pages, 1):
+            for o, score in hits:
+                found.setdefault(o.ref, [o, []])[1].append(n)
+                if score < 1:
+                    fuzzy.add(o.ref)
+            if hits:
+                groups.setdefault(frozenset(o.ref for o, _ in hits), []).append(n)
+        unclear = {r for refs, pg in groups.items() if len(refs) > len(pg) for r in refs}
+        self.rows = {}  # iid → [Auftrag, angehakt oder None (nicht wählbar)]
+        cols = [("ref", "Auftrag", 70), ("name", "Name / Firma", 220), ("city", "Ort", 130), ("pages", "Seite", 60),
+                ("note", "Hinweis", 300)]
+        frm = ttk.Frame(f)
+        frm.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        self.tree = ttk.Treeview(frm, columns=[c[0] for c in cols], show="tree headings", selectmode="browse",
+                                 height=min(18, max(6, len(found) + len(pages) - len(groups))))
+        self.tree.column("#0", width=34, stretch=False)
+        for k, t, w in cols:
+            self.tree.heading(k, text=t, anchor="w")
+            self.tree.column(k, width=w, anchor="w", stretch=k == "note")
+        sb = ttk.Scrollbar(frm, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for o, pg in sorted(found.values(), key=lambda x: x[1][0]):
+            if o.done or o.tracking:
+                on, note = None, "bereits versendet" + (f" ({o.tracking})" if o.tracking else "")
+            elif o.busy_elsewhere:
+                on, note = None, f"wird gerade von {o.locked_by} gesendet"
+            elif o.ref in unclear:
+                on, note = False, "Name passt auf mehrere Aufträge – bitte selbst wählen"
+            else:
+                on, note = True, "war schon angehakt" if o.selected else ""
+            if on is not None and o.ref in fuzzy:
+                note = (note + "; " if note else "") + "Name nur ähnlich erkannt – bitte prüfen"
+            if on and (o.validate() or o.needs_review):
+                note = (note + "; " if note else "") + "vor dem Senden prüfen (Fehler/Gewicht)"
+            iid = self.tree.insert("", "end", values=(o.ref, o.company if o.company and not o.name else o.name,
+                                                      o.city, ", ".join(map(str, pg)), note))
+            self.rows[iid] = [o, on]
+            self._paint(iid)
+        empty = [n for n, hits in enumerate(pages, 1) if not hits]
+        for n in empty:
+            snippet = " · ".join(l.strip() for l in texts[n - 1].splitlines() if len(l.strip()) > 2)[:70]
+            self.tree.insert("", "end", values=("", "–", "", n, "kein Auftrag erkannt" +
+                                                (f": {snippet}" if snippet else " (Seite ohne Text)")),
+                             tags=("none",))
+        self.tree.tag_configure("none", foreground=C["muted"])
+        self.tree.tag_configure("off", foreground=C["muted"])
+        open_left = [o for o in master.orders if master._auto_selectable(o) and o.ref not in found]
+        info = (f"{fname}: {len(pages)} Seiten, {len(found)} Aufträge erkannt"
+                + (f", {len(empty)} Seiten ohne Treffer" if empty else "")
+                + (f" – {ocr} Seiten per Texterkennung gelesen" if ocr else "") + ".")
+        ttk.Label(f, text=info, font=F["section"]).grid(row=0, column=0, sticky="w")
+        hint = "Haken per Klick oder Leertaste ändern. Bereits angehakte Aufträge bleiben angehakt."
+        if open_left:
+            hint += f"\n{len(open_left)} sendbare Aufträge der Liste kommen im Scan nicht vor."
+        ttk.Label(f, text=hint, foreground=C["muted"], justify="left").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        b = ttk.Frame(f)
+        b.grid(row=3, column=0, sticky="ew", pady=(14, 0))
+        FlatButton(b, "Abbrechen", self.destroy, "ghost").pack(side="right")
+        self.go = FlatButton(b, "", self.ok, "primary")
+        self.go.pack(side="right", padx=(12, 6))
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(1, weight=1)
+        self.tree.bind("<Button-1>", self._click)
+        self.tree.bind("<space>", lambda e: self._toggle(self.tree.focus()))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.ok())
+        self._count()
+        first = next(iter(self.rows), None)
+        if first:
+            self.tree.focus(first)
+            self.tree.selection_set(first)
+        self.after(50, self.tree.focus_set)
+        center_over(self, master)
+        self.grab_set()
+        self.wait_window()
+
+    def _paint(self, iid):
+        o, on = self.rows[iid]
+        self.tree.item(iid, image=self.icons["done" if o.done or o.tracking else "box_off" if on is None
+                                              else "box_on" if on else "box"],
+                       tags=("off",) if on is None else ())
+
+    def _click(self, e):
+        iid = self.tree.identify_row(e.y)
+        if iid in self.rows and self.tree.identify_region(e.x, e.y) in ("tree", "cell"):
+            self._toggle(iid)
+
+    def _toggle(self, iid):
+        if iid not in self.rows or self.rows[iid][1] is None:
+            return
+        self.rows[iid][1] = not self.rows[iid][1]
+        self._paint(iid)
+        self._count()
+
+    def _count(self):
+        n = sum(1 for _, on in self.rows.values() if on)
+        self.go.configure(text=f"{n} Aufträge anhaken" if n != 1 else "1 Auftrag anhaken")
+
+    def ok(self):
+        sel = [o for o, on in self.rows.values() if on]
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Es ist kein Auftrag angehakt.", parent=self)
+            return
+        self.result = sel
         self.destroy()
 
 
