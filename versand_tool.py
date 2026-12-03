@@ -3603,48 +3603,96 @@ class App(tk.Tk):
         # ── Kopfleiste (Graphit) mit Aktionen
         bar = tk.Frame(self, bg=C["steel"], padx=14, pady=10)
         bar.pack(fill="x")
-        tk.Label(bar, text=APP_NAME, bg=C["steel"], fg=C["on_steel"], font=F["brand"]).pack(side="left", padx=(0, 22))
-        self.btn_s4t = FlatButton(bar, "Aus S4T abholen", self.fetch_s4t, "bar")
-        self.btn_s4t.pack(side="left")
-        self.btn_open = FlatButton(bar, "CSV importieren…", self.open_file, "bar")
-        self.btn_open.pack(side="left", padx=(6, 0))
-        self.btn_scan = FlatButton(bar, "Scan abgleichen…", self.scan_match, "bar")
-        self.btn_scan.pack(side="left", padx=(6, 0))
-        Tooltip(self.btn_scan, "Gescannte, gedruckte Aufträge (PDF) einlesen – erkannte Namen werden angehakt")
-        self.btn_new = FlatButton(bar, "Sendung erfassen…", self.new_shipment, "bar")
-        self.btn_new.pack(side="left", padx=(6, 0))
-        # Bearbeiten/Manuell/Löschen gibt es auch per Doppelklick, Rechtsklick und Entf – bei schmalem Fenster
-        # werden sie ausgeblendet, damit Senden/Drucken/Exportieren rechts nie abgeschnitten werden
-        edit_box = tk.Frame(bar, bg=C["steel"])
-        tk.Frame(edit_box, bg=C["steel_line"], width=1).pack(side="left", fill="y", padx=10, pady=4)
-        for text, cmd in (("Bearbeiten", self.edit_current), ("Manuell versendet…", self.mark_manual),
-                          ("Löschen", self.delete_orders)):
-            FlatButton(edit_box, text, cmd, "bar").pack(side="left", padx=(0, 6))
+        brand = tk.Label(bar, text=APP_NAME, bg=C["steel"], fg=C["on_steel"], font=F["brand"])
+        brand.pack(side="left", padx=(0, 18))
+        lead = tk.Frame(bar, bg=C["steel"])   # Werkzeuge links
+        lead.pack(side="left", fill="y")
+        tail = tk.Frame(bar, bg=C["steel"])   # Arbeitsablauf rechts
+        tail.pack(side="right", fill="y")
 
-        def fit_bar():
-            # nach dem Layout ausführen, sonst sind die benötigten Breiten beim Start noch nicht berechnet
-            shown = edit_box.winfo_ismapped()
-            show = bar.winfo_width() >= bar.winfo_reqwidth() + (0 if shown else edit_box.winfo_reqwidth())
-            if show and not shown:
-                edit_box.pack(side="left", fill="y", after=self.btn_new)
-            elif not show and shown:
-                edit_box.pack_forget()
-        edit_box.pack(side="left", fill="y")
-        bar.bind("<Configure>", lambda e: self.after_idle(fit_bar))
-        FlatButton(bar, "Einstellungen", self.settings, "bar").pack(side="right")
-        tk.Frame(bar, bg=C["steel_line"], width=1).pack(side="right", fill="y", padx=10, pady=4)
-        # rechts in Arbeitsreihenfolge: Senden → Drucken → Exportieren (pack von rechts, daher umgekehrt)
-        self.btn_export = FlatButton(bar, "Exportieren…", self.export, "bar")
-        self.btn_export.pack(side="right")
-        self.btn_print = FlatButton(bar, "Labels drucken…", self.print_labels, "bar")
-        self.btn_print.pack(side="right", padx=(0, 6))
-        self.btn_send = FlatButton(bar, "Ausgewählte senden", self.send_selected, "primary")
-        self.btn_send.pack(side="right", padx=(0, 6))
-        tk.Frame(bar, bg=C["steel_line"], width=1).pack(side="right", fill="y", padx=10, pady=4)
-        FlatButton(bar, "Sendungsverfolgung", self.tracking, "bar").pack(side="right")
-        self.btn_all = FlatButton(bar, "Alle Aufträge", self.all_orders, "bar")
-        self.btn_all.pack(side="right", padx=(0, 6))
+        def btn(parent, text, cmd, variant="bar"):
+            return FlatButton(parent, text, cmd, variant)
+        self.btn_s4t = btn(lead, "Aus S4T abholen", self.fetch_s4t)
+        self.btn_open = btn(lead, "CSV importieren…", self.open_file)
+        self.btn_scan = btn(lead, "Scan abgleichen…", self.scan_match)
+        Tooltip(self.btn_scan, "Gescannte, gedruckte Aufträge (PDF) einlesen – erkannte Namen werden angehakt")
+        self.btn_new = btn(lead, "Sendung erfassen…", self.new_shipment)
+        b_edit = btn(lead, "Bearbeiten", self.edit_current)
+        b_manual = btn(lead, "Manuell versendet…", self.mark_manual)
+        b_delete = btn(lead, "Löschen", self.delete_orders)
+        self.btn_more = btn(lead, "Weitere ▾", lambda: self._bar_menu())
+        Tooltip(self.btn_more, "Aktionen, für die das Fenster gerade zu schmal ist")
+        self.btn_all = btn(tail, "Alle Aufträge", self.all_orders)
         Tooltip(self.btn_all, "Alle Speed4Trade-Aufträge der letzten 90 Tage – jeder Status, mit Rechnungen")
+        b_track = btn(tail, "Sendungsverfolgung", self.tracking)
+        # Arbeitsablauf Senden → Drucken → Exportieren bleibt immer sichtbar
+        self.btn_send = btn(tail, "Ausgewählte senden", self.send_selected, "primary")
+        self.btn_print = btn(tail, "Labels drucken…", self.print_labels)
+        self.btn_export = btn(tail, "Exportieren…", self.export)
+        b_settings = btn(tail, "Einstellungen", self.settings)
+
+        # Gruppen in Anzeigereihenfolge; zwischen Gruppen ein Trennstrich. Passt die Leiste nicht in die
+        # Fensterbreite, wandern Knöpfe nach Wichtigkeit (BAR_RANK, kleiner = länger sichtbar) ins Menü „Weitere“,
+        # statt sich zu überlagern. Bearbeiten/Manuell/Löschen gibt es auch per Doppelklick, Rechtsklick und Entf.
+        groups = [(lead, [self.btn_s4t, self.btn_scan, self.btn_open, self.btn_new]),
+                  (lead, [b_edit, b_manual, b_delete]),
+                  (tail, [self.btn_all, b_track]),
+                  (tail, [self.btn_send, self.btn_print, self.btn_export]),
+                  (tail, [b_settings])]
+        rank = {self.btn_send: 0, self.btn_print: 0, self.btn_export: 0, self.btn_s4t: 1, b_settings: 2,
+                self.btn_scan: 3, self.btn_all: 4, b_track: 5, self.btn_open: 6, self.btn_new: 7, b_edit: 8,
+                b_manual: 9, b_delete: 10}
+        self._bar = {"bar": bar, "brand": brand, "groups": groups, "rank": rank, "shown": None, "seps": []}
+
+        def fit_bar(*_):
+            # nach dem Layout ausführen, sonst sind die benötigten Breiten beim Start noch nicht berechnet
+            st = self._bar
+            avail = bar.winfo_width() - 2 * int(bar.cget("padx"))
+            if avail < 50:
+                return
+            gap, sep_w = 6, 21
+
+            def width(shown):
+                """Genaue Breite der Leiste mit diesen Knöpfen (wie unten gepackt) plus „Weitere“, falls nötig."""
+                total = brand.winfo_reqwidth() + 18 + 24  # 24: Mindestabstand zwischen links und rechts
+                for side in (lead, tail):
+                    vis = [[w for w in items if w in shown] for parent, items in groups if parent is side]
+                    vis = [v for v in vis if v]
+                    total += sum(w.winfo_reqwidth() for v in vis for w in v)
+                    total += gap * sum(len(v) - 1 for v in vis) + sep_w * max(len(vis) - 1, 0)
+                    if side is lead and len(shown) < len(rank):
+                        total += self.btn_more.winfo_reqwidth() + (gap if vis else 0)
+                return total
+            shown = set()
+            for w in sorted(rank, key=rank.get):
+                # strikt nach Wichtigkeit: kein unwichtiger Knopf, wenn ein wichtigerer fehlt
+                if rank[w] and width(shown | {w}) > avail:
+                    break
+                shown.add(w)
+            if shown == st["shown"]:
+                return
+            st["shown"] = shown
+            for w in [*rank, self.btn_more, *st["seps"]]:
+                w.pack_forget()
+            st["seps"] = []
+            for side in (lead, tail):
+                first = True
+                for parent, items in groups:
+                    vis = [w for w in items if w in shown and parent is side]
+                    if not vis:
+                        continue
+                    if not first:
+                        sep = tk.Frame(side, bg=C["steel_line"], width=1)
+                        sep.pack(side="left", fill="y", padx=10, pady=4)
+                        st["seps"].append(sep)
+                    first = False
+                    for n, w in enumerate(vis):
+                        w.pack(side="left", padx=(0 if n == 0 else gap, 0))
+                if side is lead and len(shown) < len(rank):
+                    self.btn_more.pack(side="left", padx=(gap if not first else 0, 0))
+        bar.bind("<Configure>", lambda e: self.after_idle(fit_bar))
+        # „1 Auftrag senden“ / „12 Aufträge senden“ ändert die Breite
+        self.btn_send.bind("<Configure>", lambda e: self.after_idle(fit_bar), add="+")
 
         # Tastenkürzel im Hauptfenster (Dialoge haben eigene)
         self.bind("<Control-Return>", lambda e: self.send_selected())
@@ -4268,6 +4316,23 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Datei konnte nicht gelesen werden:\n{e}")
             return
         self._add_orders(new, path, f"Import aus {os.path.basename(path)}")
+
+    def _bar_menu(self):
+        """Menü „Weitere“: die Knöpfe der Kopfleiste, die gerade nicht hineinpassen, in Leistenreihenfolge."""
+        st = self._bar
+        m = tk.Menu(self, tearoff=0)
+        for parent, items in st["groups"]:
+            hidden = [w for w in items if w not in st["shown"]]
+            if hidden and m.index("end") is not None:
+                m.add_separator()
+            for w in hidden:
+                m.add_command(label=w.cget("text"), command=w.command,
+                              state="disabled" if w._disabled else "normal")
+        b = self.btn_more
+        try:
+            m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        finally:
+            m.grab_release()
 
     def scan_match(self):
         """Gescannte Ausdrucke (PDF) einlesen und die Aufträge mit passendem Namen zum Senden anhaken."""
