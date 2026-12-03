@@ -2133,8 +2133,22 @@ def pick_list_pdf(orders, stamp, user=""):
     cx = [M + 4, M + 22, M + 70, M + 200, M + 400]  # Haken, Menge, Artikelnummer, Bezeichnung, Aufträge
     cols1 = list(zip(cx, ["", "Menge", "Artikelnummer", "Bezeichnung", "Aufträge"]))
     header(cols1)
+    def wrap_refs(refs, width):
+        """Alle Auftragsnummern, auf so viele Zeilen umbrochen wie nötig (nie abgekürzt)."""
+        lines = [""]
+        for n, r in enumerate(refs):
+            part = r + ("," if n < len(refs) - 1 else "")
+            cand = (lines[-1] + " " + part).strip()
+            if lines[-1] and _tw(cand, 8) > width:
+                lines.append(part)
+            else:
+                lines[-1] = cand
+        return lines
+
     for a in rows:
-        need(16)
+        refs = wrap_refs(a["refs"], W - M - cx[4])
+        extra = 10 * (len(refs) - 1)  # jede weitere Zeile Auftragsnummern macht die Zeile höher
+        need(16 + extra)
         if y > H - M - 40:  # neue Seite: Kopfzeile wiederholen
             header(cols1)
         box(cx[0], y)
@@ -2146,10 +2160,10 @@ def pick_list_pdf(orders, stamp, user=""):
             text(cx[1], y, qty, 10, True)
         text(cx[2], y, _fit(a["sku"] or "–", cx[3] - cx[2] - 6, 10, True), 10, True)
         text(cx[3], y, _fit(a["name"], cx[4] - cx[3] - 6, 9), 9)
-        refs = ", ".join(a["refs"])
-        text(cx[4], y, refs if _tw(refs, 8) <= W - M - cx[4] else f"{len(a['refs'])} Aufträge", 8)
-        ops.append(f"0.85 G 0.4 w {M} {y - 5:.1f} m {W - M:.1f} {y - 5:.1f} l S 0 G")
-        y -= 16
+        for k, line in enumerate(refs):
+            text(cx[4], y - 10 * k, line, 8)
+        ops.append(f"0.85 G 0.4 w {M} {y - 5 - extra:.1f} m {W - M:.1f} {y - 5 - extra:.1f} l S 0 G")
+        y -= 16 + extra
 
     for n, p in enumerate(pages, 1):
         p.append(f"BT /F1 8 Tf {W - M - 50:.1f} {M - 4:.1f} Td {_pdf_str(f'Seite {n} von {len(pages)}')} Tj ET")

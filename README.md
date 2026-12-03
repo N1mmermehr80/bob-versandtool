@@ -24,7 +24,7 @@ Holt offene Aufträge direkt aus Speed4Trade CONNECT (oder liest den S4T-Versand
    - Auswahl: alle ungedruckten, nur angehakte oder die markierte Zeile
    - Reihenfolge im Sammel-PDF: so, wie die Aufträge vor dem Senden angehakt wurden (auch über mehrere Sendevorgänge). Aufträge ohne Häkchen-Reihenfolge, z. B. von Kollegen gesendet, kommen danach in Listenreihenfolge.
    - Format: A6 für den Etikettendrucker oder A4 für den Bürodrucker (mehrere Labels pro Seite)
-   - **Pickliste** (Haken im Druckdialog, wird gemerkt): nach dem Labeldruck kommt eine A4-Liste auf den Bürodrucker – alle Artikel zusammengefasst nach Artikelnummer (Gesamtmenge – über 1 schwarz hinterlegt –, Bezeichnung, Aufträge, Abhakkästchen) zum Holen aus dem Lager. **Nur Pickliste** druckt sie ohne Labels (z. B. erneut). Die PDFs liegen im Ordner `sammeldruck`.
+   - **Pickliste** (Haken im Druckdialog, wird gemerkt): nach dem Labeldruck kommt eine A4-Liste auf den Bürodrucker – alle Artikel zusammengefasst nach Artikelnummer (Gesamtmenge – über 1 schwarz hinterlegt –, Bezeichnung, alle Auftragsnummern – bei vielen Aufträgen mehrzeilig –, Abhakkästchen) zum Holen aus dem Lager. **Nur Pickliste** druckt sie ohne Labels (z. B. erneut). Die PDFs liegen im Ordner `sammeldruck`.
    - Sendcloud liefert DHL-Labels in einem Sonderformat (~69 × 140 mm). Das Tool setzt sie automatisch formatfüllend auf echtes A6 (105 × 148 mm).
 6. **Exportieren** (Strg+E): Sendungsnummern als CSV (`Auftragsnummer;Sendungsnummer`) speichern.
 
