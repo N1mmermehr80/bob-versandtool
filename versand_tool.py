@@ -1518,13 +1518,15 @@ class S4T:
                 return found_all
             page += 1
 
-    def documents(self, order_ids):
+    def documents(self, order_ids, progress=None):
         """Dokumente am Auftrag (fetchOrderDocuments, ohne PDF-Inhalt): {order_id: [{"type", "name", "number"}]}.
-        Aufträge ohne Dokument fehlen im Ergebnis."""
+        Aufträge ohne Dokument fehlen im Ergebnis. progress(erledigt, gesamt) bei vielen Aufträgen."""
         out = {}
         ids = [int(i) for i in order_ids if str(i).strip().isdigit()]
         mandator = int(self.cfg["s4t_mandator"] or 1)
         for k in range(0, len(ids), 50):
+            if progress and len(ids) > 200 and k % 500 == 0:
+                progress(k, len(ids))
             values = "".join(f"<filter_value>{i}</filter_value>" for i in ids[k:k + 50])
             resp = self._call("fetchOrderDocuments", '<request method="fetchOrderDocuments" version="1.0.0"><filter>'
                               f'<mandator_id filter_method="=" filter_value="{mandator}"/>'
@@ -1680,8 +1682,13 @@ def s4t_order(x, default_weight):
 
 S4T_STATUS_DE = {130: "Bezahlt, Versand offen", 140: "Versendet", 240: "Bezahlt, abgeschlossen", 330: "Abgeholt",
                  990: "Storniert", 995: "Rückstand"}
-ALL_DAYS = 90                      # abgeschlossene Aufträge so weit zurück; ältere über die Suche (Enter)
+ALL_DAYS = 90                      # Standard-Zeitraum und Umfang der wöchentlichen Nachkontrolle
+ALL_RANGES = {"90 Tage": 90, "1 Jahr": 365, "Alle": None}   # Auswahl im Fenster „Alle Aufträge“
+ALL_EPOCH = dt.datetime(2000, 1, 1)                          # „Alle“: Auftragsdatum ab hier
+ALL_MAX_ROWS = 2000                # so viele Zeilen zeigt die Liste höchstens (die neuesten); Rest über die Suche
 ALL_PATH = os.path.join(APP_DIR, "s4t_alle_auftraege.json")   # nur lokal (Kundendaten), jederzeit neu abrufbar
+ALL_VIEW_PATH = os.path.join(APP_DIR, "alle_auftraege_ansicht.json")   # Zeitraum, Fensterposition
+ORDERS_TITLE = f"Alle Aufträge – {APP_NAME}"
 
 
 def _s4t_time(when: dt.datetime):
@@ -1720,29 +1727,48 @@ def record_order(rec):
 
 
 class S4TOrderCache:
-    """Lokaler Stand aller Speed4Trade-Aufträge der letzten ALL_DAYS Tage. Erster Abruf über das Auftragsdatum,
-    danach nur geänderte Aufträge (last_changed) – Dokumente werden für geänderte und offene Aufträge nachgelesen."""
+    """Lokaler Stand der Speed4Trade-Aufträge ab `covered` (Auftragsdatum). Erster Abruf bzw. Erweiterung des
+    Zeitraums über das Auftragsdatum, danach nur geänderte Aufträge (last_changed); einmal pro Woche werden die
+    letzten ALL_DAYS Tage komplett nachgelesen. Dokumente werden für geänderte und offene Aufträge nachgelesen.
+    Ein kleinerer Zeitraum blendet nur aus – gespeicherte Aufträge bleiben erhalten."""
 
     def __init__(self, path=None):
         self.path = path or ALL_PATH
-        self.records, self.synced = {}, ""
+        self.records, self.synced, self.covered = {}, "", ""
 
     def load(self):
         try:
             d = json.load(open(self.path, encoding="utf-8"))
             self.records, self.synced = d.get("records", {}), d.get("synced", "")
+            self.covered = d.get("covered", "")
+            if self.records and not self.covered and self.synced:  # Stand vor v1.8.0: immer 90 Tage
+                self.covered = (dt.datetime.fromisoformat(self.synced)
+                                - dt.timedelta(days=ALL_DAYS)).isoformat(timespec="seconds")
         except (OSError, ValueError):
-            self.records, self.synced = {}, ""
+            self.records, self.synced, self.covered = {}, "", ""
         return self
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"synced": self.synced, "records": self.records}, f, ensure_ascii=False)
+            json.dump({"synced": self.synced, "covered": self.covered, "records": self.records}, f,
+                      ensure_ascii=False)
         os.replace(tmp, self.path)
 
-    def sync(self, s4t, progress=lambda text: None):
+    @staticmethod
+    def range_start(days, now=None):
+        return (now or dt.datetime.now()) - dt.timedelta(days=days) if days else ALL_EPOCH
+
+    def needs_fetch(self, days):
+        """True, wenn der gewählte Zeitraum weiter zurückreicht als der gespeicherte Stand."""
+        try:
+            covered = dt.datetime.fromisoformat(self.covered) if self.covered else None
+        except ValueError:
+            covered = None
+        return not self.records or covered is None or covered > self.range_start(days) + dt.timedelta(days=1)
+
+    def sync(self, s4t, progress=lambda text: None, days=ALL_DAYS):
         """Mit Speed4Trade abgleichen. Rückgabe: Anzahl neuer/geänderter Aufträge."""
         now = dt.datetime.now()
         since = None
@@ -1750,14 +1776,19 @@ class S4TOrderCache:
             since = dt.datetime.fromisoformat(self.synced) if self.synced else None
         except ValueError:
             pass
-        if since is None or not self.records or now - since > dt.timedelta(days=7):
-            progress("Hole alle Aufträge der letzten 90 Tage aus Speed4Trade…")
+        covered = self.covered
+        if self.needs_fetch(days):
+            start = self.range_start(days, now)
+            progress("Hole alle Aufträge aus Speed4Trade…" if days is None
+                     else f"Hole alle Aufträge seit {start:%d.%m.%Y} aus Speed4Trade…")
+            flt = f'<order_date from_date="{_s4t_time(start)}" allow_null="false"/>'
+            covered = start.isoformat(timespec="seconds")
+        elif since is None or now - since > dt.timedelta(days=7):
+            progress(f"Lese die letzten {ALL_DAYS} Tage neu aus Speed4Trade…")
             flt = f'<order_date from_date="{_s4t_time(now - dt.timedelta(days=ALL_DAYS))}" allow_null="false"/>'
-            full = True
         else:
             progress("Gleiche mit Speed4Trade ab…")
             flt = f'<last_changed from_date="{_s4t_time(since - dt.timedelta(minutes=15))}"/>'
-            full = False
         found = s4t.fetch_filtered(flt, lambda p, n: progress(f"Hole Aufträge aus Speed4Trade… Seite {p} von {n}"))
         fresh = {}
         for x in found:
@@ -1768,33 +1799,169 @@ class S4TOrderCache:
             old = self.records.get(rec["id"])
             if old:
                 rec["order"]["docs"] = old["order"].get("docs", [])
+                if old.get("looked_up"):
+                    rec["looked_up"] = True
             fresh[rec["id"]] = rec
-        records = {} if full else dict(self.records)
+        records = dict(self.records)
         records.update(fresh)
-        limit = (now - dt.timedelta(days=ALL_DAYS)).isoformat(timespec="minutes")
-        records = {k: r for k, r in records.items() if r["date"] >= limit or r["group"] == "Offen"}
         ids = sorted(set(fresh) | {k for k, r in records.items() if r["group"] == "Offen"})
         if ids:
             progress(f"Lese Dokumente zu {len(ids)} Aufträgen…")
-            docs = s4t.documents(ids)
+            docs = s4t.documents(ids, lambda k, n: progress(f"Lese Dokumente… {k} von {n} Aufträgen"))
             for k in ids:
                 if k in records:
                     records[k]["order"]["docs"] = docs.get(k, [])
-        self.records, self.synced = records, now.isoformat(timespec="seconds")
+        self.records, self.synced, self.covered = records, now.isoformat(timespec="seconds"), covered
         self.save()
         return len(fresh)
 
     def lookup(self, s4t, number):
-        """Auftrag per Auftragsnummer direkt aus Speed4Trade (auch älter als ALL_DAYS); wird mit gespeichert."""
+        """Auftrag per Auftragsnummer direkt aus Speed4Trade (auch außerhalb des Zeitraums); wird mit gespeichert."""
         found = s4t.fetch_filtered(f'<order_number filter_method="=" filter_value="{xml_escape(number)}"/>')
         recs = [s4t_record(x) for x in found]
         if recs:
             docs = s4t.documents([r["id"] for r in recs])
             for r in recs:
                 r["order"]["docs"] = docs.get(r["id"], [])
+                r["looked_up"] = True
                 self.records[r["id"]] = r
             self.save()
         return recs
+
+
+# --------------------------------------------------------------------------- Verbindung zwischen den Fenstern
+# Hauptfenster und „Alle Aufträge“ laufen als eigene Programme. Sie erreichen sich über einen kleinen Empfänger
+# nur auf 127.0.0.1; Anschluss und Zufallsschlüssel stehen in APP_DIR (nur für den eigenen Benutzer lesbar).
+IPC_FILES = {"main": os.path.join(APP_DIR, "ipc_hauptfenster.json"),
+             "orders": os.path.join(APP_DIR, "ipc_alle_auftraege.json")}
+
+
+def _read_line(conn, limit=8_000_000):
+    data = b""
+    while not data.endswith(b"\n") and len(data) < limit:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def ipc_serve(name, handler):
+    """Empfänger starten. handler(msg) läuft im Empfangs-Thread und gibt die Antwort (dict) zurück.
+    Rückgabe: Funktion zum Beenden (entfernt auch die Datei mit Anschluss und Schlüssel)."""
+    import secrets
+    import socket
+    token = secrets.token_hex(16)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    path = IPC_FILES[name]
+    os.makedirs(APP_DIR, exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"port": srv.getsockname()[1], "token": token, "pid": os.getpid()}, f)
+    os.replace(path + ".tmp", path)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return  # beendet
+            with conn:
+                try:
+                    conn.settimeout(5)
+                    msg = json.loads(_read_line(conn).decode("utf-8"))
+                    if not isinstance(msg, dict) or msg.get("token") != token:
+                        continue
+                    reply = handler(msg) or {"ok": True}
+                except Exception as e:
+                    reply = {"ok": False, "error": str(e)}
+                try:
+                    conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+                except OSError:
+                    pass
+    threading.Thread(target=loop, daemon=True).start()
+
+    def stop():
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            if json.load(open(path, encoding="utf-8")).get("pid") == os.getpid():
+                os.remove(path)
+        except (OSError, ValueError):
+            pass
+    return stop
+
+
+def ipc_send(name, msg, timeout=3):
+    """Nachricht an das andere Fenster. Rückgabe: Antwort (dict) oder None, wenn es nicht läuft."""
+    import socket
+    try:
+        info = json.load(open(IPC_FILES[name], encoding="utf-8"))
+        try:  # dem Empfänger erlauben, sein Fenster nach vorn zu holen (Windows sperrt das sonst)
+            ctypes.windll.user32.AllowSetForegroundWindow(int(info["pid"]))
+        except (AttributeError, OSError, ValueError):
+            pass
+        with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=timeout) as conn:
+            conn.settimeout(timeout)
+            conn.sendall(json.dumps({**msg, "token": info["token"]}, ensure_ascii=False).encode("utf-8") + b"\n")
+            data = _read_line(conn)
+        reply = json.loads(data.decode("utf-8")) if data else None
+        return reply if isinstance(reply, dict) and reply.get("ok") else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def launch_self(*args):
+    """Dieses Programm erneut starten (eigener Prozess), z. B. mit --auftraege."""
+    import subprocess
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    subprocess.Popen(cmd + list(args), close_fds=True, env=env)
+
+
+def bring_to_front(win):
+    win.deiconify()
+    win.lift()
+    try:
+        win.attributes("-topmost", True)
+        win.after(300, lambda: win.attributes("-topmost", False))
+    except tk.TclError:
+        pass
+    win.focus_force()
+
+
+DESKTOP_LINK_PS = r"""
+$ErrorActionPreference = 'Stop'
+$desk = [Environment]::GetFolderPath('Desktop')
+$lnk = Join-Path $desk ($env:BOB_LNK_NAME + '.lnk')
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+$s.TargetPath = $env:BOB_LNK_TARGET
+$s.Arguments = '--auftraege'
+$s.WorkingDirectory = Split-Path $env:BOB_LNK_TARGET
+$s.IconLocation = $env:BOB_LNK_TARGET + ',0'
+$s.Description = 'Alle Speed4Trade-Aufträge'
+$s.Save()
+Write-Output $lnk
+"""
+
+
+def create_desktop_link():
+    """Desktop-Verknüpfung „Order Desk – Alle Aufträge“ (exe mit --auftraege). Rückgabe: Pfad der Verknüpfung."""
+    import subprocess
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("Verknüpfungen gibt es nur in der exe-Version.")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                        base64.b64encode(DESKTOP_LINK_PS.encode("utf-16-le")).decode()],
+                       env={**os.environ, "BOB_LNK_NAME": f"{APP_NAME} – Alle Aufträge",
+                            "BOB_LNK_TARGET": sys.executable},
+                       capture_output=True, text=True, timeout=30,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "unbekannter Fehler").strip()[:300])
+    return r.stdout.strip()
 
 
 # --------------------------------------------------------------------------- Direkter Druck (ohne PDF-Programm)
@@ -3598,6 +3765,11 @@ class App(tk.Tk):
         if removed:
             self._update_status(f"{len(removed)} erledigte Aufträge (gedruckt und exportiert) aus der Liste entfernt.")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._ipc_stop = None
+        try:
+            self._ipc_stop = ipc_serve("main", self._ipc_request)
+        except OSError:
+            pass  # „Alle Aufträge“ kann dann nur nachschlagen, Aktionen melden „nicht geöffnet“
         self.after(150, self._poll)
         if BACKEND is not None:
             self.after(3000, self._sync_tick)
@@ -3637,7 +3809,8 @@ class App(tk.Tk):
         self.btn_more = btn(lead, "Weitere ▾", lambda: self._bar_menu())
         Tooltip(self.btn_more, "Aktionen, für die das Fenster gerade zu schmal ist")
         self.btn_all = btn(tail, "Alle Aufträge", self.all_orders)
-        Tooltip(self.btn_all, "Alle Speed4Trade-Aufträge der letzten 90 Tage – jeder Status, mit Rechnungen")
+        Tooltip(self.btn_all, "Alle Speed4Trade-Aufträge in einem eigenen Fenster – jeder Status, mit Rechnungen, "
+                             "Zeitraum wählbar")
         b_track = btn(tail, "Sendungsverfolgung", self.tracking)
         # Arbeitsablauf Senden → Drucken → Exportieren bleibt immer sichtbar
         self.btn_send = btn(tail, "Ausgewählte senden", self.send_selected, "primary")
@@ -4920,17 +5093,51 @@ class App(tk.Tk):
         self._track_win = TrackingWindow(self, self.cfg)
 
     def all_orders(self):
-        """Fenster mit allen Speed4Trade-Aufträgen (jeder Status); nur einmal offen."""
+        """„Alle Aufträge“ als eigenes Programm öffnen bzw. nach vorn holen, wenn es schon läuft."""
         if not self.cfg.s4t_ready:
             messagebox.showinfo(APP_NAME, "Die Speed4Trade-Anbindung ist noch nicht eingerichtet.")
             return
-        win = getattr(self, "_all_win", None)
-        if win is not None and win.winfo_exists():
-            win.deiconify()
-            win.lift()
-            win.focus_set()
+        if ipc_send("orders", {"cmd": "raise"}):
             return
-        self._all_win = OrdersWindow(self, self.cfg)
+        try:
+            launch_self("--auftraege")
+            self._update_status("„Alle Aufträge“ wird in einem eigenen Fenster geöffnet …")
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"„Alle Aufträge“ konnte nicht geöffnet werden:\n{e}")
+
+    def _ipc_request(self, msg):
+        """Anfrage aus „Alle Aufträge“ (Empfangs-Thread): nur einreihen, ausgeführt wird in _poll."""
+        if msg.get("cmd") in ("invoice_print", "invoice_mail", "new_shipment", "return") \
+                and isinstance(msg.get("record"), dict):
+            self.q.put(("ipc", msg))
+            return {"ok": True}
+        return {"ok": msg.get("cmd") == "ping"}
+
+    def _stop_ipc(self):
+        if getattr(self, "_ipc_stop", None):
+            self._ipc_stop()
+            self._ipc_stop = None
+
+    def _ipc_action(self, msg):
+        bring_to_front(self)
+        if self.busy:
+            messagebox.showinfo(APP_NAME, "Es läuft gerade ein Vorgang. Bitte danach in „Alle Aufträge“ "
+                                          "erneut auslösen.")
+            return
+        try:
+            o = record_order(msg["record"])
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Auftrag aus „Alle Aufträge“ nicht lesbar:\n{e}")
+            return
+        cmd = msg["cmd"]
+        if cmd == "invoice_print":
+            self.print_invoices([o])
+        elif cmd == "invoice_mail":
+            self.mail_invoices([o])
+        elif cmd == "new_shipment":
+            self.new_shipment(o)
+        elif cmd == "return":
+            self.create_return(o)
 
     def send_one(self, o):
         """„Senden“ direkt am Auftrag (Spalte in der Liste oder Knopf im Detailbereich)."""
@@ -5093,7 +5300,9 @@ class App(tk.Tk):
         try:
             while True:
                 kind, val = self.q.get_nowait()
-                if kind == "row":
+                if kind == "ipc":
+                    self._ipc_action(val)
+                elif kind == "row":
                     self._update_row(val)
                     if self.tree.focus() == str(val):
                         self._show_details()
@@ -5263,6 +5472,8 @@ class App(tk.Tk):
         # Ohne Reset übernimmt die neue exe den Entpackordner der alten (PyInstaller-onefile) – mit alten
         # Modulen, und er wird beim Beenden gelöscht. Dann hängt der Neustart.
         env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        ipc_send("orders", {"cmd": "quit"})  # „Alle Aufträge“ hält sonst die Programmdateien fest
+        self._stop_ipc()
         if self.update_info.get("kind") == "zip":  # neue Version installiert sich selbst, sobald wir beendet sind
             subprocess.Popen([exe, "--install", os.path.dirname(sys.executable), str(os.getpid())],
                              cwd=os.path.dirname(exe), close_fds=True, env=env)
@@ -5277,6 +5488,7 @@ class App(tk.Tk):
                           "Bereits erzeugte Sendungsnummern sind gespeichert."):
             return
         self.save_session()
+        self._stop_ipc()
         self.destroy()
 
     # ----- Arbeitsliste speichern / laden
@@ -7993,17 +8205,32 @@ ALL_COLS = [("date", "Datum", 110), ("ref", "Auftrag", 65), ("status", "Status",
             ("value", "Wert €", 70), ("items", "Artikel", 200)]
 
 
-class OrdersWindow(tk.Toplevel):
-    """Alle Speed4Trade-Aufträge der letzten 90 Tage in jedem Status – zum Nachschlagen, für Rechnungen,
-    Retouren und Nachlieferungen. Die Versand-Arbeitsliste im Hauptfenster bleibt davon unberührt."""
+class OrdersApp(tk.Tk):
+    """Alle Speed4Trade-Aufträge in jedem Status – als eigenes Programm (exe --auftraege) mit eigenem Eintrag in der
+    Taskleiste, unabhängig vom Hauptfenster. Zum Nachschlagen, für Rechnungen, Retouren und Nachlieferungen.
+    Aktionen, die die Arbeitsliste oder das Protokoll betreffen, führt das Hauptfenster aus (ipc_send)."""
 
     REFRESH_MS = 5 * 60 * 1000
 
-    def __init__(self, master, cfg: Config):
-        super().__init__(master)
-        self.cfg, self.q, self.running = cfg, queue.Queue(), False
+    def __init__(self):
+        try:  # eigene Gruppe in der Taskleiste statt unter dem Hauptfenster
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BOB.OrderDesk.AlleAuftraege")
+        except (AttributeError, OSError):
+            pass
+        super().__init__()
+        try:
+            base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+            self.iconbitmap(default=os.path.join(base, "app.ico"))
+        except Exception:
+            pass
+        self.cfg, self.q, self.running = Config(), queue.Queue(), False
+        apply_colors(self.cfg)
+        apply_theme(self)
+        self.configure(bg=C["hall"])
         self.cache = S4TOrderCache().load()
-        self.title(f"Alle Aufträge – {APP_NAME}")
+        self.view = self._load_view()
+        self._derived, self._fill_job = {}, None
+        self.title(ORDERS_TITLE)
         self.minsize(980, 520)
 
         top = tk.Frame(self, bg=C["hall"], padx=14, pady=10)
@@ -8019,7 +8246,15 @@ class OrdersWindow(tk.Toplevel):
         e.bind("<Return>", lambda ev: self.lookup())
         Tooltip(e, "Auftrag, Name, Ort, Artikel, Sendungs-, eBay- oder Rechnungsnummer. "
                    "Enter mit einer Auftragsnummer sucht auch ältere Aufträge in Speed4Trade.")
-        self.search.trace_add("write", lambda *a: self._fill())
+        self.search.trace_add("write", lambda *a: self._fill_soon())
+        self._search_entry = e
+        tk.Label(top, text="Zeitraum", bg=C["hall"], fg=C["muted"], font=F["small"]).pack(side="left", padx=(16, 6))
+        self.range = tk.StringVar(value=self.view.get("range") if self.view.get("range") in ALL_RANGES else "90 Tage")
+        cb = ttk.Combobox(top, textvariable=self.range, values=list(ALL_RANGES), state="readonly", width=9)
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda ev: self._range_changed())
+        Tooltip(cb, "Wie weit zurück die Liste reicht. Offene Aufträge stehen immer drin. „Alle“ holt beim ersten Mal "
+                    "die ganze Speed4Trade-Historie (einige Minuten), danach nur noch Änderungen.")
         self.btn_refresh = FlatButton(top, "Aktualisieren", self.reload, "primary")
         self.btn_refresh.pack(side="right")
         self.info_label = tk.Label(top, text="", bg=C["hall"], fg=C["muted"], font=F["small"])
@@ -8028,6 +8263,8 @@ class OrdersWindow(tk.Toplevel):
         self.filter = tk.StringVar(value="Alle")
         self.tabs = FilterTabs(self, self.filter, self._fill, ALL_FILTERS, ALL_TABS)
         self.tabs.pack(fill="x", padx=14)
+        self.count_label = tk.Label(self, text="", bg=C["hall"], fg=C["muted"], font=F["small"], anchor="w")
+        self.count_label.pack(fill="x", padx=16, pady=(4, 0))
 
         frm = tk.Frame(self, bg=C["line"], padx=1, pady=1)
         frm.pack(fill="both", expand=True, padx=14, pady=(6, 0))
@@ -8079,12 +8316,80 @@ class OrdersWindow(tk.Toplevel):
         self.details.tag_configure("warn", foreground=C["amber_ink"])
         self.details.configure(state="disabled")
 
-        self.bind("<Escape>", lambda ev: self.destroy())
-        center_over(self, master, (1240, 760))
+        self.geometry(self.view.get("geometry") or "1240x760")
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Control-f>", lambda ev: (self._search_entry.focus_set(), self._search_entry.select_range(0, "end")))
+        self._ipc_stop = None
+        try:
+            self._ipc_stop = ipc_serve("orders", self._ipc_request)
+        except OSError:
+            pass  # ohne Empfänger öffnet der Knopf im Hauptfenster notfalls ein zweites Fenster
         self._fill()
         self.after(100, self._poll)
-        self.reload()
-        self.after(self.REFRESH_MS, self._auto)
+        if not self.cfg.s4t_ready:
+            self.info_label.configure(text="Speed4Trade ist noch nicht eingerichtet (Einstellungen im Hauptfenster)")
+        else:
+            self.reload()
+            self.after(self.REFRESH_MS, self._auto)
+        self.after(1500, self._offer_desktop_link)
+
+    # ----- Fenster
+    @staticmethod
+    def _load_view():
+        try:
+            d = json.load(open(ALL_VIEW_PATH, encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_view(self):
+        try:
+            if self.state() == "normal":
+                self.view["geometry"] = self.geometry()
+            self.view["range"] = self.range.get()
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(ALL_VIEW_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.view, f)
+        except (OSError, tk.TclError):
+            pass
+
+    def close(self):
+        self._save_view()
+        if self._ipc_stop:
+            self._ipc_stop()
+        self.destroy()
+
+    def _ipc_request(self, msg):
+        """Läuft im Empfangs-Thread: nur in die Warteschlange legen, die Oberfläche bedient _poll."""
+        if msg.get("cmd") in ("raise", "quit"):
+            self.q.put((msg["cmd"], None))
+            return {"ok": True}
+        return {"ok": False, "error": "unbekannter Befehl"}
+
+    def _offer_desktop_link(self):
+        """Einmalig anbieten: Verknüpfung auf dem Desktop, damit das Fenster ohne Hauptfenster startet."""
+        if self.view.get("link_asked") or not getattr(sys, "frozen", False):
+            return
+        self.view["link_asked"] = True
+        self._save_view()
+        if not messagebox.askyesno(APP_NAME, "„Alle Aufträge“ läuft jetzt als eigenes Fenster und lässt sich auch "
+                                             "ohne das Hauptfenster öffnen.\n\nVerknüpfung „Order Desk – Alle "
+                                             "Aufträge“ auf dem Desktop anlegen?", parent=self):
+            return
+        try:
+            create_desktop_link()
+            self.info_label.configure(text="Verknüpfung auf dem Desktop angelegt")
+        except Exception as e:
+            messagebox.showwarning(APP_NAME, f"Die Verknüpfung konnte nicht angelegt werden:\n{e}", parent=self)
+
+    def _days(self):
+        return ALL_RANGES.get(self.range.get(), ALL_DAYS)
+
+    def _range_changed(self):
+        self._save_view()
+        self._fill()
+        if self.cache.needs_fetch(self._days()) and self.cfg.s4t_ready:
+            self.reload()
 
     # ----- Daten
     def _auto(self):
@@ -8099,9 +8404,11 @@ class OrdersWindow(tk.Toplevel):
         self.running = True
         self.btn_refresh.state(["disabled"])
 
+        days = self._days()
+
         def run():
             try:
-                n = self.cache.sync(S4T(self.cfg), lambda text: self.q.put(("progress", text)))
+                n = self.cache.sync(S4T(self.cfg), lambda text: self.q.put(("progress", text)), days)
                 self.q.put(("done", n))
             except Exception as e:
                 self.q.put(("error", (e, quiet)))
@@ -8131,13 +8438,20 @@ class OrdersWindow(tk.Toplevel):
                 if kind == "progress":
                     self.info_label.configure(text=val)
                     continue
+                if kind == "raise":
+                    bring_to_front(self)
+                    continue
+                if kind == "quit":
+                    self.close()
+                    return
                 self.running = False
                 self.btn_refresh.state(["!disabled"])
                 stamp = dt.datetime.now().strftime("%H:%M")
                 if kind == "done":
-                    self.info_label.configure(text=f"Stand {stamp} – {len(self.cache.records)} Aufträge"
-                                              + (f", {val} neu/geändert" if val else ""))
+                    self.info_label.configure(text=f"Stand {stamp}" + (f", {val} neu/geändert" if val else ""))
                     self._fill()
+                    if self.cache.needs_fetch(self._days()):  # Zeitraum während des Abrufs vergrößert
+                        self.after(200, self.reload)
                 elif kind == "lookup":
                     number, recs = val
                     self.info_label.configure(text=f"Auftrag {number} aus Speed4Trade geladen" if recs
@@ -8163,40 +8477,65 @@ class OrdersWindow(tk.Toplevel):
         parts += [d.get("number", "") for d in o.get("docs", [])]
         return " ".join(parts).lower()
 
+    def _fill_soon(self):
+        """Suche: erst nach kurzer Tipppause neu füllen (bei vielen Aufträgen spürbar schneller)."""
+        if self._fill_job:
+            self.after_cancel(self._fill_job)
+        self._fill_job = self.after(250, self._fill)
+
+    def _row(self, r):
+        """Suchtext, Rechnung ja/nein und Zeilenwerte – je Datensatz einmal berechnet."""
+        d = self._derived.get(r["id"])
+        if d and d[0] is r:
+            return d[1:]
+        o = r["order"]
+        items = ", ".join(f'{i["qty"]:g}× {i["sku"] or i["name"][:30]}' for i in o.get("items", []))
+        value = sum(i["price"] * i["qty"] for i in o.get("items", []) + o.get("discounts", []))
+        date = r["date"]
+        values = (f"{date[8:10]}.{date[5:7]}.{date[:4]} {date[11:16]}" if len(date) >= 16 else date, r["ref"],
+                  r["status"], o.get("name") or o.get("company", ""),
+                  ", ".join(p["tracking"] for p in r["packets"] if p["tracking"]),
+                  f'{o.get("zip", "")} {o.get("city", "")}'.strip(), r["channel"], f"{value:.2f}".replace(".", ","),
+                  items)
+        d = (r, self._haystack(r), bool(record_order(r).invoices), values)
+        self._derived[r["id"]] = d
+        return d[1:]
+
     def _fill(self):
+        self._fill_job = None
         keep = self.tree.focus()
         words = self.search.get().lower().split()
+        start = S4TOrderCache.range_start(self._days()).isoformat(timespec="minutes")
         counts = dict.fromkeys(ALL_FILTERS, 0)
         rows = []
+        f = self.filter.get()
         for r in sorted(self.cache.records.values(), key=lambda r: (r["date"], r["ref"]), reverse=True):
-            if words and not all(w in self._haystack(r) for w in words):
+            if r["date"] < start and r["group"] != "Offen" and not r.get("looked_up"):
                 continue
-            has_inv = bool(record_order(r).invoices)
+            hay, has_inv, values = self._row(r)
+            if words and not all(w in hay for w in words):
+                continue
             counts["Alle"] += 1
             counts[r["group"]] += 1
             counts["Rechnung"] += has_inv
-            f = self.filter.get()
             if f == "Alle" or f == r["group"] or (f == "Rechnung" and has_inv):
-                rows.append(r)
+                rows.append((r, values))
         self.tabs.update_counts(counts)
         self.tree.delete(*self.tree.get_children())
-        for r in rows:
-            o = r["order"]
-            items = ", ".join(f'{i["qty"]:g}× {i["sku"] or i["name"][:30]}' for i in o.get("items", []))
-            value = sum(i["price"] * i["qty"] for i in o.get("items", []) + o.get("discounts", []))
-            date = r["date"]
-            self.tree.insert("", "end", iid=r["id"], tags=(r["group"],), values=(
-                f"{date[8:10]}.{date[5:7]}.{date[:4]} {date[11:16]}" if len(date) >= 16 else date, r["ref"],
-                r["status"], o.get("name") or o.get("company", ""),
-                ", ".join(p["tracking"] for p in r["packets"] if p["tracking"]),
-                f'{o.get("zip", "")} {o.get("city", "")}'.strip(), r["channel"], f"{value:.2f}".replace(".", ","),
-                items))
+        shown = rows[:ALL_MAX_ROWS]
+        for r, values in shown:
+            self.tree.insert("", "end", iid=r["id"], tags=(r["group"],), values=values)
+        n = len(rows)
+        fmt = lambda x: f"{x:,}".replace(",", ".")
+        self.count_label.configure(
+            text="" if not n else f"{fmt(n)} Aufträge" if n <= ALL_MAX_ROWS else
+            f"Die neuesten {fmt(ALL_MAX_ROWS)} von {fmt(n)} Aufträgen – ältere über die Suche finden")
         if keep and self.tree.exists(keep):
             self.tree.focus(keep)
             self.tree.selection_set(keep)
-        elif len(rows) == 1:
-            self.tree.focus(rows[0]["id"])
-            self.tree.selection_set(rows[0]["id"])
+        elif len(shown) == 1:
+            self.tree.focus(shown[0][0]["id"])
+            self.tree.selection_set(shown[0][0]["id"])
         self._show_details()
 
     def _current(self):
@@ -8210,7 +8549,8 @@ class OrdersWindow(tk.Toplevel):
         t.delete("1.0", "end")
         if not r:
             self.det_title.configure(text="Auftrag")
-            t.insert("end", "Auftrag in der Liste auswählen. Ältere Aufträge: Auftragsnummer eingeben und Enter.",
+            t.insert("end", "Auftrag in der Liste auswählen. Aufträge außerhalb des Zeitraums: Auftragsnummer "
+                            "eingeben und Enter.",
                      ("muted",))
         else:
             o = record_order(r)
@@ -8269,15 +8609,40 @@ class OrdersWindow(tk.Toplevel):
         self.clipboard_append(text)
         self.info_label.configure(text=f"{text} kopiert")
 
-    def print_invoice(self):
+    def _to_main(self, cmd, label):
+        """Aktion im Hauptfenster ausführen (Arbeitsliste, Protokoll, gemeinsame Ablage liegen dort).
+        Läuft es nicht, wird es nach Rückfrage gestartet und die Aktion übergeben, sobald es bereit ist."""
         r = self._current()
-        if r:
-            self.master.print_invoices([record_order(r)])
+        if not r:
+            return
+        msg = {"cmd": cmd, "record": r}
+        if ipc_send("main", msg):
+            self.info_label.configure(text=f"{label}: weiter im Order-Desk-Hauptfenster")
+            return
+        if not messagebox.askyesno(APP_NAME, f"„{label}“ läuft über das Order-Desk-Hauptfenster, und das ist "
+                                             "gerade nicht geöffnet.\n\nJetzt starten?", parent=self):
+            return
+        try:
+            launch_self()
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Order Desk konnte nicht gestartet werden:\n{e}", parent=self)
+            return
+        self.info_label.configure(text="Order Desk wird gestartet…")
+
+        def wait():
+            for _ in range(90):
+                time.sleep(1)
+                if ipc_send("main", msg):
+                    self.q.put(("progress", f"{label}: weiter im Order-Desk-Hauptfenster"))
+                    return
+            self.q.put(("progress", "Order Desk hat nicht geantwortet – bitte die Aktion dort erneut auslösen"))
+        threading.Thread(target=wait, daemon=True).start()
+
+    def print_invoice(self):
+        self._to_main("invoice_print", "Rechnung drucken")
 
     def mail_invoice(self):
-        r = self._current()
-        if r:
-            self.master.mail_invoices([record_order(r)])
+        self._to_main("invoice_mail", "Rechnung per Mail")
 
     def open_dhl(self):
         r = self._current()
@@ -8287,14 +8652,10 @@ class OrdersWindow(tk.Toplevel):
             webbrowser.open(DHL_TRACK_PAGE.format(urllib.parse.quote(nums[0])))
 
     def new_from(self):
-        r = self._current()
-        if r:
-            self.master.new_shipment(record_order(r), parent=self)
+        self._to_main("new_shipment", "Neue Sendung")
 
     def return_from(self):
-        r = self._current()
-        if r:
-            self.master.create_return(record_order(r), parent=self)
+        self._to_main("return", "Retourenlabel")
 
 
 def selftest(path):
@@ -8315,5 +8676,7 @@ if __name__ == "__main__":
         sys.exit(run_installer(sys.argv[2], int(sys.argv[3])))
     if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
         selftest(sys.argv[2])
+    elif len(sys.argv) > 1 and sys.argv[1] == "--auftraege":
+        OrdersApp().mainloop()
     else:
         App().mainloop()
