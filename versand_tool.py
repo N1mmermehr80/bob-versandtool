@@ -3326,7 +3326,14 @@ $m.To = $d.to
 $m.Subject = $d.subject
 $m.Body = $d.body
 foreach ($f in $d.files) { [void]$m.Attachments.Add([string]$f) }
-if ($d.display) { $m.Display($false) } else { $m.Close(1) }
+if ($d.display) {
+    $m.Display($false)
+    # Outlook darf nach vorn (Order Desk hat das vorher per AllowSetForegroundWindow erlaubt): erst über Outlook
+    # selbst, sonst über den Fenstertitel (beginnt mit dem Betreff)
+    Start-Sleep -Milliseconds 300
+    try { $m.GetInspector.Activate() } catch {}
+    try { [void](New-Object -ComObject WScript.Shell).AppActivate($d.subject) } catch {}
+} else { $m.Close(1) }
 """
 
 
@@ -3336,6 +3343,11 @@ def outlook_draft(to, subject, body, files, display=True):
     import tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
         json.dump({"to": to, "subject": subject, "body": body, "files": files, "display": display}, f)
+    if display:  # sonst blinkt der Entwurf nur in der Taskleiste (Windows-Vordergrundsperre)
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        except (AttributeError, OSError):
+            pass
     try:
         cmd = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
                base64.b64encode(OUTLOOK_PS.encode("utf-16-le")).decode()]
@@ -8617,7 +8629,7 @@ class OrdersApp(tk.Tk):
             return
         msg = {"cmd": cmd, "record": r}
         if ipc_send("main", msg):
-            self.info_label.configure(text=f"{label}: weiter im Order-Desk-Hauptfenster")
+            self.info_label.configure(text=f"{label}: wird im Order-Desk-Hauptfenster ausgeführt")
             return
         if not messagebox.askyesno(APP_NAME, f"„{label}“ läuft über das Order-Desk-Hauptfenster, und das ist "
                                              "gerade nicht geöffnet.\n\nJetzt starten?", parent=self):
@@ -8633,7 +8645,7 @@ class OrdersApp(tk.Tk):
             for _ in range(90):
                 time.sleep(1)
                 if ipc_send("main", msg):
-                    self.q.put(("progress", f"{label}: weiter im Order-Desk-Hauptfenster"))
+                    self.q.put(("progress", f"{label}: wird im Order-Desk-Hauptfenster ausgeführt"))
                     return
             self.q.put(("progress", "Order Desk hat nicht geantwortet – bitte die Aktion dort erneut auslösen"))
         threading.Thread(target=wait, daemon=True).start()
