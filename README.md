@@ -72,6 +72,17 @@ Automatisch korrigierte Aufträge bleiben weiß, Details dazu stehen im Hinweisb
 | blau | war schon in Sendcloud vorhanden |
 | lila | manuell versendet |
 
+## GEL Express (schwere Sendungen, Radsätze)
+
+Einrichten unter **Einstellungen → GEL**: Depotnummer, Kundennummer, Benutzername und Passwort der GEL-Internetsendungserfassung (service.equicon.de), dazu die Vorgaben Leistung (Standard `2` = Express 48) und Colli (`kg x Länge x Breite x Höhe`, Standard `20x70x70x25`). „Verbindung testen“ meldet sich einmal an. Passwort verschlüsselt pro PC, Depot/Kundennummer/Vorgaben gelten für alle Plätze.
+
+- **Rechtsklick am Auftrag → Über GEL versenden…**: Dialog mit Leistung, Anzahl Colli, Gewicht und Maßen je Colli (alle Colli gleich). Bei einem Radsatz sind 4 Colli vorbelegt. **Bei GEL anlegen** legt die Sendung sofort an, **Nur vormerken** setzt den Auftrag auf GEL – er geht dann mit dem normalen „Senden“ über GEL. „Doch über DHL versenden“ hebt das wieder auf.
+- **Avis:** Im Dialog stehen Telefon und E-Mail des Kunden (änderbar, Änderungen gehen in den Auftrag) und die Auswahl **kein Avis / SMS-Avis / E-Mail-Avis** (Vorschlag: E-Mail, sonst SMS). An GEL geht das als Sonderleistung A mit Avis-Typ 20 (SMS, Nummer als +49…) bzw. 21 (E-Mail). Ohne gültige Nummer/Adresse lässt sich der Auftrag nicht senden. Die Telefonnummer kommt aus der Lieferadresse, sonst aus der Rechnungsadresse in Speed4Trade.
+- **Ablauf:** Das Tool meldet sich im Portal an, sucht nach einer schon angelegten Sendung mit der Auftragsnummer als Referenz (60 Tage, keine doppelten Sendungen), lädt eine Importzeile hoch (CSV-Format laut GEL-Beschreibung „Import_Shipment_CSV.pdf“), wertet die Prüfung des Portals aus und speichert. Die Antwort enthält die **GEL-Sendungsnummer**. Danach wird das Etikett geladen (PDF A6, je Colli eine Seite, für den Etikettendrucker) und der Versand an Speed4Trade gemeldet (Versanddienstleister „GEL“).
+- Absender ist die Adresse zur GEL-Kundennummer, Frankatur frei. Zustellhinweis = Adresszusatz, Kontakt = Telefon (sonst E-Mail). GEL liefert nach DE, AT, LU, CH.
+- Die Sendungsverfolgung im Tool fragt nur DHL ab; GEL-Sendungen stehen dort nicht.
+- Technik: Der GEL-Server spricht nur ältere TLS-Verfahren, das Tool lässt dafür SECLEVEL=1 zu (Zertifikat wird weiter geprüft).
+
 ## Speed4Trade-Anbindung
 
 Einrichten unter **Einstellungen → Speed4Trade-Anbindung…**: Server-Adresse, Webservice-Benutzer und Passwort. Liegt eine `.env` mit `S4T_IP`, `S4T_Benutzername` und `S4T_Passwort` neben der exe, werden die Werte beim ersten Start übernommen.

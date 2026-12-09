@@ -12,6 +12,8 @@ import ctypes.wintypes
 import datetime as dt
 import hashlib
 import http.client
+import http.cookiejar
+from html import unescape as html_unescape
 import io
 import json
 import os
@@ -130,6 +132,11 @@ DEFAULTS = {
     "dhl_return_receiver": "",  # Retouren-Empfänger-ID aus dem GKP, gehört zur Retouren-Abrechnungsnummer
     "dhl_return_billing": "",   # Abrechnungsnummer DHL Retoure (Verfahren 07), nur zum Abrufen der Empfänger-ID
     "dhl_track_user": "",      # GKP-Benutzer mit Recht „Sendungsverfolgung“ (leer = dhl_user), Passwort verschlüsselt
+    "gel_depot": "",           # GEL Express Internetsendungserfassung: Depotnummer (3-stellig)
+    "gel_knr": "",             # GEL-Kundennummer
+    "gel_user": "",            # Benutzername im GEL-Portal, Passwort verschlüsselt pro PC
+    "gel_service": "2",        # Standard-Leistung: 2 = Express 48
+    "gel_colli": "20x70x70x25",  # Standard je Colli: kg x Länge x Breite x Höhe (cm), Radsatz = 4 Colli
     "color_theme": "Standard",  # Farbschema (THEMES), pro PC
     "color_bar": "",           # eigene Leistenfarbe #RRGGBB (leer = aus dem Schema)
     "color_accent": "",        # eigene Akzentfarbe #RRGGBB (leer = aus dem Schema)
@@ -141,7 +148,7 @@ SHARED_SETTINGS = ("default_weight_kg", "shipping_option_de", "shipping_option_e
                    "sender_house_number", "sender_postal_code", "sender_city", "sender_country", "use_history",
                    "s4t_host", "s4t_cert_sha256", "s4t_tag", "s4t_status_id", "s4t_status_extra", "s4t_mandator", "s4t_report",
                    "carrier", "dhl_sandbox", "dhl_billing", "dhl_profile", "dhl_print_format",
-                   "dhl_return_receiver", "dhl_return_billing")
+                   "dhl_return_receiver", "dhl_return_billing", "gel_depot", "gel_knr", "gel_service", "gel_colli")
 REQUIRED_SENDER = (("sender_company", "Absender Firma"), ("sender_street", "Absender Straße"),
                    ("sender_house_number", "Absender Hausnr."), ("sender_postal_code", "Absender PLZ"),
                    ("sender_city", "Absender Ort"), ("sender_country", "Absender Land"),
@@ -269,6 +276,20 @@ class Config:
         self.cp["settings"]["dhl_password_enc"] = protect(password)
 
     @property
+    def gel_password(self):
+        return unprotect(self.cp["settings"].get("gel_password_enc", ""))
+
+    @gel_password.setter
+    def gel_password(self, pw):
+        self.cp["settings"]["gel_password_enc"] = protect(pw)
+
+    @property
+    def gel_missing(self):
+        return [n for v, n in ((self["gel_depot"], "GEL Depotnummer"), (self["gel_knr"], "GEL Kundennummer"),
+                               (self["gel_user"], "GEL Benutzername"), (self.gel_password, "GEL Passwort"))
+                if not str(v).strip()]
+
+    @property
     def carrier_missing(self):
         """Fehlende Zugangsdaten für den eingestellten Versandweg (leer = bereit)."""
         if self["carrier"] != "dhl":
@@ -354,6 +375,10 @@ class Order:
         self.s4t_reported = ""       # Zeitpunkt der Versandmeldung an Speed4Trade
         self.s4t_error = ""
         self.docs = []               # Dokumente am Auftrag in Speed4Trade: [{"type", "name", "number"}]
+        self.carrier = ""            # "" = eingestellter Versandweg (Sendcloud/DHL), "gel" = GEL Express
+        self.gel_service = ""        # GEL-Leistung (z. B. "2" = Express 48)
+        self.gel_colli = []          # GEL-Colli: [[kg, Länge, Breite, Höhe], …] in ganzen kg/cm
+        self.gel_avis = ""           # GEL-Avis: "" = keins, "sms" (Avis-Typ 20) oder "mail" (Avis-Typ 21)
 
     def to_dict(self):
         return dict(self.__dict__)
@@ -439,6 +464,15 @@ class Order:
             err.append("Hausnummer fehlt")
         if not self.items:
             err.append("keine Artikel")
+        if self.carrier == "gel":
+            if not self.gel_colli:
+                err.append("GEL: keine Colli angegeben")
+            if self.country not in GEL_COUNTRY:
+                err.append("GEL liefert nur nach DE, AT, LU und CH")
+            if self.gel_avis and not gel_avis_target(self):
+                err.append("GEL " + GEL_AVIS[self.gel_avis] + ": " + ("Mobilnummer" if self.gel_avis == "sms"
+                                                                      else "E-Mail-Adresse") + " fehlt oder ist ungültig")
+            return err
         if not (0 < self.weight <= 31.5):
             err.append("Gewicht je Paket muss zwischen 0 und 31,5 kg liegen")
         if not (1 <= self.parcels <= 20):
@@ -1122,7 +1156,218 @@ def carrier(cfg: Config):
 
 def label_client(cfg: Config, parcel_id):
     """Zum Nachladen eines Labels: Herkunft steht an der ID, unabhängig vom eingestellten Versandweg."""
+    if str(parcel_id).startswith(GEL_PREFIX):
+        return GEL(cfg)
     return DHL(cfg) if str(parcel_id).startswith(DHL_PREFIX) else Sendcloud(cfg)
+
+
+# --------------------------------------------------------------------------- GEL Express
+
+GEL_PREFIX = "gel:"  # parcel_id-Kennung für GEL-Sendungen, dahinter die interne Sendungs-ID des Portals
+GEL_BASE = "https://www.service.equicon.de/gel/"
+GEL_SERVICES = [("2", "Express 48"), ("O", "Express 24"), ("M", "Express 12"), ("P2", "Palettiert 48")]
+GEL_COUNTRY = {"DE": "D", "AT": "A", "LU": "L", "CH": "CH"}
+
+
+class GELError(SendcloudError):
+    pass
+
+
+def gel_service_name(code):
+    return dict(GEL_SERVICES).get(code, code)
+
+
+def parse_gel_colli(text):
+    """„20x70x70x25“ → [20, 70, 70, 25] (kg, Länge, Breite, Höhe als ganze Zahlen > 0), sonst None."""
+    parts = re.split(r"\s*[x×*;/]\s*", (text or "").strip().lower())
+    if len(parts) != 4 or not all(x.isdigit() and int(x) > 0 for x in parts):
+        return None
+    return [int(x) for x in parts]
+
+
+GEL_AVIS = {"": "kein Avis", "sms": "SMS-Avis", "mail": "E-Mail-Avis"}
+GEL_DIAL = {"DE": "49", "AT": "43", "CH": "41", "LU": "352"}
+
+
+def gel_phone(phone, country="DE"):
+    """Telefonnummer im Format, das GEL sicher annimmt: +<Land><Nummer> ohne Trennzeichen (ein Bindestrich gilt bei
+    GEL als Durchwahl). Leer, wenn keine brauchbare Nummer."""
+    p = re.sub(r"\(0\)", "", phone or "")
+    plus = p.strip().startswith("+")
+    d = re.sub(r"\D", "", p)
+    if not plus and d.startswith("00"):
+        d, plus = d[2:], True
+    elif not plus and d.startswith("0"):
+        d, plus = GEL_DIAL.get((country or "DE").upper(), "49") + d[1:], True
+    return f"+{d}" if plus and 8 <= len(d) <= 15 else ""
+
+
+def gel_avis_target(o: Order):
+    """Empfänger des Avis laut Auswahl: Mobilnummer bzw. E-Mail-Adresse (leer = nicht möglich)."""
+    if o.gel_avis == "sms":
+        return gel_phone(o.phone, o.country)
+    if o.gel_avis == "mail":
+        return o.email.strip() if EMAIL_RX.match(o.email or "") else ""
+    return ""
+
+
+def _gel_text(v, n):
+    """Wert für die GEL-Importdatei: ohne Semikolon, Pipe und Zeilenumbruch, Latin-1, gekürzt."""
+    v = re.sub(r"[;|\r\n\t]+", " ", str(v or "")).strip()
+    return v.encode("latin-1", "replace").decode("latin-1")[:n]
+
+
+def gel_line(o: Order, colli, service):
+    """Eine Zeile der GEL-Importdatei (Beschreibung „Import_Shipment_CSV.pdf“ im Portal, Stand 24.04.2024):
+    41 Spalten mit Semikolon, ohne Kopfzeile. Längen wie im Portal-Dialog (Namen/Straße 35, Referenz 15)."""
+    land = GEL_COUNTRY.get((o.country or "").upper())
+    if not land:
+        raise GELError(f"GEL liefert nur nach Deutschland, Österreich, Luxemburg und in die Schweiz (Land {o.country})")
+    if not colli:
+        raise GELError("Keine Colli angegeben")
+    c = [""] * 41
+    c[1] = "N"                                     # Absender = Adresse zur Kundennummer
+    c[9] = _gel_text(o.ref, 15)                    # eigene Referenz (Auftragsnummer)
+    name1, name2 = (o.company, o.name) if o.company else (o.name, "")
+    c[10], c[11] = _gel_text(name1, 35), _gel_text(name2, 35)
+    c[12] = _gel_text(f"{o.street} {o.house}".strip(), 35)
+    c[13], c[14], c[15] = land, _gel_text(o.zip, 10), _gel_text(o.city, 35)
+    c[16], c[17], c[18], c[24] = str(len(colli)), "N", service, "f"   # Colli, kein POD, Leistung, frei
+    c[25] = _gel_text(o.addr2, 40)                 # Zustellinformation (Rollkarte)
+    if o.gel_avis:                                 # Sonderleistung A (Avisierung) per SMS (20) oder E-Mail (21)
+        target = gel_avis_target(o)
+        if not target:
+            raise GELError("Für das " + GEL_AVIS[o.gel_avis] + " fehlt eine gültige "
+                           + ("Mobilnummer" if o.gel_avis == "sms" else "E-Mail-Adresse"))
+        c[19], c[34], c[37] = "A", _gel_text(target, 100), "20" if o.gel_avis == "sms" else "21"
+    c[35] = _gel_text(gel_phone(o.phone, o.country) or (o.email if EMAIL_RX.match(o.email or "") else ""), 40)
+    c[36] = "|".join(f"|{int(kg)}|{int(l)}|{int(b)}|{int(h)}" for kg, l, b, h in colli)
+    return ";".join(c)
+
+
+class GEL:
+    """GEL Express über die Internetsendungserfassung (EQUIcon) – Anmeldung wie im Browser, Sendung per CSV-Import
+    anlegen (Hochladen, dann Speichern; die Antwort enthält die Sendungsnummer), Etikett als PDF (A6, eine Seite je
+    Colli). Der Server spricht nur ältere TLS-Verfahren (SHA1-CBC), daher SECLEVEL=1; das Zertifikat wird geprüft.
+    Schnittstelle wie DHL: test, existing, announce, label_pdf."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        ctx = ssl.create_default_context()
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                                              urllib.request.HTTPSHandler(context=ctx))
+        self.op.addheaders = [("User-Agent", f"Mozilla/5.0 ({APP_NAME} {APP_VERSION})")]
+        self.logged_in = False
+
+    def _open(self, path, data=None, headers=None, login=True, retry=True):
+        if login and not self.logged_in:
+            self.login()
+        req = urllib.request.Request(urllib.parse.urljoin(GEL_BASE, path), data=data, headers=headers or {})
+        try:
+            with self.op.open(req, timeout=90) as r:
+                body, url = r.read(), r.geturl()
+        except urllib.error.HTTPError as e:
+            raise GELError(f"GEL-Portal: HTTP {e.code} bei {path}")
+        except urllib.error.URLError as e:
+            raise GELError(f"Keine Verbindung zum GEL-Portal: {e.reason}")
+        if login and "customer_login" in url:  # Sitzung abgelaufen
+            self.logged_in = False
+            if retry:
+                return self._open(path, data, headers, login, retry=False)
+            raise GELError("Die Anmeldung beim GEL-Portal ging verloren")
+        return body, url
+
+    def login(self):
+        c = self.cfg
+        if c.gel_missing:
+            raise GELError("GEL-Zugang unvollständig (Einstellungen → GEL): " + ", ".join(c.gel_missing))
+        self._open("customer_login.jsp", login=False)
+        body, url = self._open("dologinCustomer", urllib.parse.urlencode(
+            {"depot": c["gel_depot"].strip(), "knr": c["gel_knr"].strip(), "username": c["gel_user"].strip(),
+             "password": c.gel_password, "x": "5", "y": "5"}).encode(), login=False)
+        if "shipment_list" not in url:
+            text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"(?is)<(script|style).*?</\1>", "",
+                                                                        body.decode("latin-1"))))
+            m = re.search(r"(?i)((?:fehler|ungültig|falsch|gesperrt|nicht)[^.!]{0,120}[.!]?)", text)
+            raise GELError("Das GEL-Portal hat die Anmeldung abgelehnt – Depot, Kundennummer, Benutzer und Passwort "
+                           "prüfen" + (f" ({m.group(1).strip()})" if m else ""))
+        self.logged_in = True
+
+    def test(self):
+        self.login()
+        return f"\n\nDepot {self.cfg['gel_depot']}, Kunde {self.cfg['gel_knr']}"
+
+    @staticmethod
+    def _rows(page):
+        """Zeilen der Sendungsliste: [(Sendungs-ID, [Zellen])]."""
+        out = []
+        for tr in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", page):
+            m = re.search(r"_displayShipment\s*\('(\d+)'\)", tr)
+            if not m:
+                continue
+            cells = [re.sub(r"\s+", " ", html_unescape(re.sub(r"<[^>]+>", " ", c))).strip()
+                     for c in re.findall(r"(?is)<td[^>]*>(.*?)</td>", tr)]
+            out.append((m.group(1), cells))
+        return out
+
+    def existing(self, o: Order):
+        """Schon angelegte GEL-Sendungen zum Auftrag: Suche nach der Referenz in den letzten 60 Tagen (ohne
+        gelöschte). Schützt vor doppelten Sendungen, auch von anderen Arbeitsplätzen."""
+        today = dt.date.today()
+        ref = _gel_text(o.ref, 15)
+        body, _ = self._open("customer/shipment_list.jsp", urllib.parse.urlencode(
+            {"p_action": "load", "p_dlv_status": "0", "p_date_from": f"{today - dt.timedelta(days=60):%d.%m.%Y}",
+             "p_date_to": f"{today:%d.%m.%Y}", "p_snr": "*", "p_reference": ref, "p_cnr": "*",
+             "p_show_extended_options": "0", "p_load_type": "0", "p_status_type": "0", "p_sorted_by": "DATE",
+             "sortad": "DESC"}).encode())
+        found = []
+        for sid, cells in self._rows(body.decode("latin-1")):
+            snr = next((x for x in cells if re.fullmatch(r"\d{8,14}", x)), "")
+            if snr and ref in cells:
+                found.append({"tracking_number": snr, "id": GEL_PREFIX + sid})
+        return found
+
+    def announce(self, o: Order):
+        """Sendung anlegen: Importdatei hochladen, Prüfung des Portals auswerten, dann speichern."""
+        line = gel_line(o, o.gel_colli, o.gel_service or self.cfg["gel_service"] or "2") + "\r\n"
+        bnd = "----OrderDesk" + os.urandom(8).hex()
+        data = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\n\r\n"
+                f"--{bnd}\r\nContent-Disposition: form-data; name=\"shipment_data_file_name\"; "
+                f"filename=\"auftrag_{re.sub(r'[^A-Za-z0-9_-]', '_', o.ref)}.csv\"\r\n"
+                "Content-Type: text/csv\r\n\r\n").encode() + line.encode("latin-1") + f"\r\n--{bnd}--\r\n".encode()
+        body, _ = self._open("customer/SShipmentUpload", data, {"Content-Type": f"multipart/form-data; boundary={bnd}"})
+        page = body.decode("latin-1")
+        row = re.search(r'(?is)<tr[^>]*id="row_sts_1".*?</tr>', page)
+        if not row:
+            raise GELError("Das GEL-Portal hat die Importdatei nicht angenommen")
+        if not re.search(r'id="sts_1"[^>]*class="[^"]*\bvalid\b', row.group(0)):
+            why = [html_unescape(t) for t in re.findall(r'title="([^"]+)"', row.group(0))
+                   if re.search(r"(?i)ungültig|ung&uuml;ltig|fehl|falsch|pflicht|nicht|unbekannt", html_unescape(t))]
+            raise GELError("GEL lehnt die Sendung ab: " + ("; ".join(why) or "unbekannter Fehler – bitte im Portal "
+                                                             "unter „Sendungen importieren“ prüfen"))
+        body, _ = self._open("customer/shipmentimport_ajax.jsp?a=store&id=1")
+        try:
+            x = ET.fromstring(body)
+        except ET.ParseError:
+            raise GELError("Unerwartete Antwort des GEL-Portals beim Speichern – bitte im Portal prüfen, ob die "
+                           "Sendung angelegt wurde")
+        find = lambda tag: (x.findtext(f".//{tag}") if x.tag != tag else x.text) or ""
+        if find("status").strip() != "OK" or not find("snr").strip():
+            raise GELError(f"GEL hat die Sendung nicht gespeichert: {find('error').strip() or 'ohne Begründung'}")
+        if find("hint").strip():
+            o.hints.append("GEL: " + find("hint").strip())
+        return {"tracking_number": find("snr").strip(), "id": GEL_PREFIX + find("sid").strip()}
+
+    def label_pdf(self, parcel_id):
+        """Etiketten der Sendung für den Etikettendrucker: PDF, A6, eine Seite je Colli."""
+        sid = str(parcel_id).removeprefix(GEL_PREFIX)
+        body, _ = self._open("customer/shipmentLabelPrint.pdf", urllib.parse.urlencode(
+            {"sid": "", "snr": "", "sidlist": sid + ",", "ao": "0", "sloa4": "0", "pi": "0", "iid": "0",
+             "printlbl": "\xa0Etiketten erzeugen\xa0"}, encoding="latin-1").encode())
+        if not body.startswith(b"%PDF"):
+            raise GELError("Das GEL-Portal hat kein Etikett geliefert")
+        return body
 
 
 # --------------------------------------------------------------------------- DHL-Sendungsverfolgung
@@ -1261,7 +1506,7 @@ def tracking_archive(days):
                 sent = dt.datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
             except ValueError:
                 continue
-            if sent < since:
+            if sent < since or row[3].startswith(GEL_PREFIX):  # GEL-Sendungen kennt die DHL-Abfrage nicht
                 continue
             via = "Retoure" if row[3].startswith(DHL_RETURN_PREFIX) else "DHL direkt" \
                 if row[3].startswith(DHL_PREFIX) else "Sendcloud" if row[3].strip() else "manuell"
@@ -1588,7 +1833,8 @@ class S4T:
         # bereits eingetragene Sendungsnummern nicht noch einmal senden, S4T legte sonst weitere Pakete an
         known = {(t.text or "").strip() for t in before.iter("tracking_number")} if before is not None else set()
         infos = "".join(f"<shipping_information><tracking_number>{xml_escape(t)}</tracking_number>"
-                        "<shipping_provider_identifier>DHL</shipping_provider_identifier>"
+                        f"<shipping_provider_identifier>{'GEL' if o.carrier == 'gel' else 'DHL'}"
+                        "</shipping_provider_identifier>"
                         f"<shipping_date>{dt.datetime.now():%Y-%m-%dT%H:%M:%S}</shipping_date></shipping_information>"
                         for t in o.tracking.split(", ") if t and t not in known)
         def shipped(infos=""):
@@ -1646,7 +1892,7 @@ def s4t_order(x, default_weight):
     o.name = " ".join(p for p in (t(a, "first_name"), t(a, "last_name")) if p)
     o.company, o.street, o.house = t(a, "firm"), t(a, "street"), t(a, "house_number")
     o.addr2, o.zip, o.city = t(a, "street_addition"), t(a, "postal_code"), t(a, "city")
-    o.country, o.phone = t(a, "country_code_iso").upper(), t(a, "phone_number")
+    o.country, o.phone = t(a, "country_code_iso").upper(), t(a, "phone_number") or t(x.find("invoice_address"), "phone_number")
     if not o.street and t(a, "street_and_house_number"):
         o.street = t(a, "street_and_house_number")
     if not o.name:
@@ -4431,10 +4677,20 @@ class App(tk.Tk):
         option = self.cfg["shipping_option_de"] if o.country == self.cfg["sender_country"] else self.cfg["shipping_option_eu"]
         src = {"Export": "aus S4T-Export", "Historie": "aus früheren Sendungen", "Regel": "Radsatz-Regel",
                "Standard": "Standardgewicht", "manuell": "manuell geändert"}.get(o.weight_source, o.weight_source)
-        ship = [("Pakete\t", "muted"), (f"{o.parcels} × {fmt_kg(o.weight)}", "b"),
-                (f"\n\t{src}", "warn" if o.needs_review else "muted"),
-                ("\nWert\t", "muted"), (fmt_eur(o.value), "b"),
-                ("\nVersand\t", "muted"), (SHIPPING_LABELS.get(option, option), ""),
+        if o.carrier == "gel":
+            ship = [("Colli\t", "muted"), (f"{len(o.gel_colli)} · {sum(c[0] for c in o.gel_colli)} kg", "b"),
+                    ("\n\t" + ", ".join(f"{c[1]}×{c[2]}×{c[3]}" for c in o.gel_colli[:4])
+                     + (" …" if len(o.gel_colli) > 4 else "") + " cm", "muted"),
+                    ("\nWert\t", "muted"), (fmt_eur(o.value), "b"),
+                    ("\nVersand\t", "muted"), (f"GEL {gel_service_name(o.gel_service)}", "b"),
+                    ("\nAvis\t", "muted"), ((GEL_AVIS[o.gel_avis] + (f" an {gel_avis_target(o)}" if o.gel_avis
+                                                                       else "")), "" if o.gel_avis else "muted")]
+        else:
+            ship = [("Pakete\t", "muted"), (f"{o.parcels} × {fmt_kg(o.weight)}", "b"),
+                    (f"\n\t{src}", "warn" if o.needs_review else "muted"),
+                    ("\nWert\t", "muted"), (fmt_eur(o.value), "b"),
+                    ("\nVersand\t", "muted"), (SHIPPING_LABELS.get(option, option), "")]
+        ship += [
                 ("\nStatus\t", "muted"), (o.status, "ok" if o.done else "")]
         for n, t in enumerate(o.tracking.split(", ") if o.tracking else []):
             ship += [("\nSdg.-Nr.\t" if n == 0 else "\n\t", "muted"), (t, "mono")]
@@ -5151,6 +5407,35 @@ class App(tk.Tk):
         elif cmd == "return":
             self.create_return(o)
 
+    def send_gel(self, o):
+        """Auftrag über GEL Express versenden: Leistung und Colli im Dialog wählen, dann sofort anlegen."""
+        if self.busy or o.done:
+            return
+        if self.cfg.gel_missing:
+            messagebox.showinfo(APP_NAME, "Für GEL fehlt noch:\n\n• " + "\n• ".join(self.cfg.gel_missing)
+                                + "\n\nBitte unter Einstellungen → GEL eintragen.")
+            self.settings("GEL")
+            if self.cfg.gel_missing:
+                return
+        d = GelDialog(self, o, self.cfg)
+        if not d.result:
+            return
+        o.carrier, o.gel_service, o.gel_colli = "gel", d.result["service"], d.result["colli"]
+        o.gel_avis, o.phone, o.email = d.result["avis"], d.result["phone"], d.result["email"]
+        o.error = ""
+        if o.status == "Fehler":
+            o.status = "neu"
+        i = self.orders.index(o)
+        self._after_change(str(i))
+        if d.result["send"]:
+            self._send([o])
+
+    def unset_gel(self, o):
+        if self.busy or o.done:
+            return
+        o.carrier, o.gel_service, o.gel_colli, o.gel_avis = "", "", [], ""
+        self._after_change(str(self.orders.index(o)))
+
     def send_one(self, o):
         """„Senden“ direkt am Auftrag (Spalte in der Liste oder Knopf im Detailbereich)."""
         if self.busy or not self._can_send(o):
@@ -5165,9 +5450,29 @@ class App(tk.Tk):
             sel = [o for o in sel if not o.validate()]
             if not sel:
                 return
-        if self.cfg.carrier_missing:
+        gel_sel = [o for o in sel if o.carrier == "gel"]
+        missing_access = (self.cfg.carrier_missing if len(gel_sel) < len(sel) else []) + \
+            (self.cfg.gel_missing if gel_sel else [])
+        if missing_access:
             messagebox.showerror(APP_NAME, "Zugangsdaten fehlen – bitte unter Einstellungen eintragen:\n\n• "
-                                 + "\n• ".join(self.cfg.carrier_missing))
+                                 + "\n• ".join(missing_access))
+            return
+        if gel_sel and len(gel_sel) == len(sel):
+            colli = sum(len(o.gel_colli) for o in gel_sel)
+            kg = sum(c[0] for o in gel_sel for c in o.gel_colli)
+            if not messagebox.askyesno(APP_NAME, f"{len(gel_sel)} Auftrag/Aufträge mit {colli} Colli ({kg} kg) bei "
+                                                 "GEL Express anlegen?\n\nLeistung: " + ", ".join(sorted({
+                                                     gel_service_name(o.gel_service) for o in gel_sel}))
+                                       + "\nAvis: " + "; ".join(f"{o.ref}: {GEL_AVIS[o.gel_avis]}"
+                                                                + (f" an {gel_avis_target(o)}" if o.gel_avis else "")
+                                                                for o in gel_sel[:5])
+                                       + "\n\nDie Sendung ist kostenpflichtig, das Etikett wird gleich geladen."):
+                return
+            self.busy = True
+            for b in (self.btn_send, self.btn_open, self.btn_new, self.btn_export, self.btn_s4t):
+                b.state(["disabled"])
+            self.progress.configure(maximum=len(sel), value=0)
+            threading.Thread(target=self._worker, args=(sel,), daemon=True).start()
             return
         dhl = self.cfg["carrier"] == "dhl"
         missing = [label for k, label in REQUIRED_SENDER
@@ -5177,8 +5482,8 @@ class App(tk.Tk):
                                  + "\n• ".join(missing))
             self.settings()
             return
-        high = [o for o in sel if o.value / o.parcels > 500]
-        n_parcels = sum(o.parcels for o in sel)
+        high = [o for o in sel if o.value / o.parcels > 500 and o.carrier != "gel"]
+        n_parcels = sum(o.parcels for o in sel if o.carrier != "gel")
         via = ("direkt bei DHL" + (" (TESTUMGEBUNG)" if self.cfg["dhl_sandbox"] == "1" else "")) if dhl else "bei Sendcloud"
         msg = (f"{len(sel)} Auftrag/Aufträge mit insgesamt {n_parcels} Paket(en) {via} anlegen und bei DHL "
                f"anmelden?\n\nGesamtgewicht {sum(o.weight * o.parcels for o in sel):.2f} kg. "
@@ -5186,6 +5491,9 @@ class App(tk.Tk):
         if high:
             msg += (f"\n\nHinweis: {len(high)} Sendung(en) über 500 € Warenwert (DHL-Standardhaftung): "
                     + ", ".join(o.ref for o in high[:10]))
+        if gel_sel:
+            msg += (f"\n\nDazu {len(gel_sel)} Auftrag/Aufträge über GEL Express: "
+                    + ", ".join(o.ref for o in gel_sel[:10]))
         if not messagebox.askyesno(APP_NAME, msg):
             return
         self.busy = True
@@ -5238,9 +5546,14 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Meldung an Speed4Trade fehlgeschlagen:\n\n{o.s4t_error}")
 
     def _worker(self, sel):
-        sc = carrier(self.cfg)
-        where = "bei DHL" if isinstance(sc, DHL) else "in Sendcloud"
+        default_sc, gel = carrier(self.cfg), None
         for n, o in enumerate(sel, 1):
+            if o.carrier == "gel":
+                gel = gel or GEL(self.cfg)
+                sc = gel
+            else:
+                sc = default_sc
+            where = "bei GEL" if isinstance(sc, GEL) else "bei DHL" if isinstance(sc, DHL) else "in Sendcloud"
             i = self.orders.index(o)
             if BACKEND is not None:  # erst im gemeinsamen Ordner reservieren – nur einer kann gewinnen
                 try:
@@ -5265,20 +5578,21 @@ class App(tk.Tk):
             try:
                 o.status, o.error = "wird gesendet…", ""
                 self.q.put(("row", i))
-                ex = sc.existing(o) if isinstance(sc, DHL) else sc.existing(o.ref)
+                ex = sc.existing(o) if isinstance(sc, (DHL, GEL)) else sc.existing(o.ref)
                 if ex:
                     o.tracking = ", ".join(p["tracking_number"] for p in ex)
                     o.parcel_id = ", ".join(str(p["id"]) for p in ex)
                     o.status = "bereits vorhanden"
-                    if len(ex) < o.parcels:
+                    if len(ex) < o.parcels and not isinstance(sc, GEL):
                         o.hints.append(f"Achtung: {where} nur {len(ex)} von {o.parcels} Paketen vorhanden – "
                                        "fehlende bitte manuell anlegen")
                     append_log(o, f"bereits {where} vorhanden, nicht neu angelegt")
                     self._fetch_labels(sc, o, [(p["tracking_number"], p["id"]) for p in ex])
                 else:
                     tracks, ids = [], []
+                    total = 1 if isinstance(sc, GEL) else o.parcels  # GEL: eine Sendung mit allen Colli
                     try:
-                        for k in range(o.parcels):
+                        for k in range(total):
                             p = sc.announce(o)
                             tracks.append(p["tracking_number"])
                             ids.append(str(p["id"]))
@@ -5289,18 +5603,21 @@ class App(tk.Tk):
                     finally:
                         o.tracking, o.parcel_id = ", ".join(tracks), ", ".join(ids)
                         if tracks:
-                            append_log(o, f"Label erstellt ({len(tracks)} von {o.parcels} Paketen)")
+                            append_log(o, f"GEL-Sendung angelegt ({gel_service_name(o.gel_service)}, "
+                                          f"{len(o.gel_colli)} Colli, {GEL_AVIS[o.gel_avis]})" if isinstance(sc, GEL)
+                                       else f"Label erstellt ({len(tracks)} von {o.parcels} Paketen)")
                     o.status = "Label erstellt"
-                    try:
-                        self.weights.add(o)  # eigene Erfahrungswerte, unabhängig vom Versandweg
-                    except OSError:
-                        pass
+                    if not isinstance(sc, GEL):
+                        try:
+                            self.weights.add(o)  # eigene Erfahrungswerte, unabhängig vom Versandweg
+                        except OSError:
+                            pass
                 o.selected = False
                 if o.s4t_id and self.cfg["s4t_report"] == "1" and not o.s4t_reported:
                     self._report_s4t(o)
             except Exception as e:
                 o.status, o.error = "Fehler", str(e)
-                if o.tracking:  # Mehrpaket-Sendung nur teilweise angelegt
+                if o.tracking and not isinstance(sc, GEL):  # Mehrpaket-Sendung nur teilweise angelegt
                     o.status = "teilweise"
                     o.error = f"Nur {len(o.tracking.split(', '))} von {o.parcels} Paketen angelegt: {e}"
             o.locked_by = o.locked_at = ""  # Reservierung freigeben (wird mit dem Ergebnis gespeichert)
@@ -5867,6 +6184,12 @@ class App(tk.Tk):
             m.add_command(label="An Speed4Trade als versendet melden…", command=self.report_s4t_current,
                           state="normal" if o.tracking and not o.s4t_reported else "disabled")
         m.add_command(label="Retourenlabel erstellen…", command=lambda: self.create_return(o))
+        m.add_separator()
+        m.add_command(label="Über GEL versenden…", command=lambda: self.send_gel(o),
+                      state="disabled" if o.done or o.busy_elsewhere else "normal")
+        if o.carrier == "gel" and not o.done:
+            m.add_command(label="Doch über " + ("DHL" if self.cfg["carrier"] == "dhl" else "Sendcloud")
+                                + " versenden (GEL aufheben)", command=lambda: self.unset_gel(o))
         if o.s4t_id:
             inv = self._invoice_targets(o)
             more = f" ({len(inv)} angehakte Aufträge)" if len(inv) > 1 else ""
@@ -7039,6 +7362,105 @@ class EditDialog(tk.Toplevel):
         return True
 
 
+class GelDialog(tk.Toplevel):
+    """GEL-Versand für einen Auftrag: Leistung, Anzahl Colli, Gewicht und Maße je Colli (alle Colli gleich)."""
+
+    def __init__(self, master, o: Order, cfg: Config):
+        super().__init__(master)
+        self.o, self.cfg, self.result = o, cfg, None
+        self.title(f"Auftrag {o.ref} über GEL Express versenden")
+        self.resizable(False, False)
+        self.transient(master)
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both")
+        ttk.Label(f, text=", ".join(x for x in (o.company, o.name, f"{o.country}-{o.zip} {o.city}") if x),
+                  font=F["body_b"]).grid(row=0, column=0, columnspan=2, sticky="w")
+        self.names = [f"{n} ({c})" for c, n in GEL_SERVICES]
+        cur = o.gel_service or cfg["gel_service"] or "2"
+        self.service = tk.StringVar(value=next((x for x in self.names if x.endswith(f"({cur})")), self.names[0]))
+        default = parse_gel_colli(cfg["gel_colli"]) or [20, 70, 70, 25]
+        if o.gel_colli:
+            n, (kg, ln, br, ht) = len(o.gel_colli), o.gel_colli[0]
+        elif o.weight_source == "Regel" or WHEELSET_RX.search(" ".join(i["name"] for i in o.items)):
+            n, (kg, ln, br, ht) = 4, default  # Radsatz: je Rad ein Colli
+        else:
+            n, kg, (ln, br, ht) = 1, max(1, -(-int(o.weight * o.parcels * 100) // 100)), default[1:]
+        self.vars = {}
+        if o.carrier == "gel":
+            avis = o.gel_avis
+        else:  # Vorschlag: E-Mail-Avis, sonst SMS, sonst keins
+            avis = "mail" if EMAIL_RX.match(o.email or "") else "sms" if gel_phone(o.phone, o.country) else ""
+        self.avis = tk.StringVar(value=avis)
+        rows = [("service", "Leistung", None), ("n", "Anzahl Colli", n), ("kg", "Gewicht je Colli (kg)", kg),
+                ("l", "Länge (cm)", ln), ("b", "Breite (cm)", br), ("h", "Höhe (cm)", ht),
+                ("avis", "Avis", None), ("phone", "Telefon (für SMS)", o.phone), ("email", "E-Mail", o.email)]
+        for r, (k, label, v) in enumerate(rows, 1):
+            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            if k == "service":
+                ttk.Combobox(f, textvariable=self.service, values=self.names, state="readonly",
+                             width=22).grid(row=r, column=1, sticky="w", padx=(10, 0), pady=(10, 3))
+                continue
+            if k == "avis":
+                box = ttk.Frame(f)
+                box.grid(row=r, column=1, sticky="w", padx=(10, 0), pady=(10, 3))
+                for val in ("", "sms", "mail"):
+                    ttk.Radiobutton(box, text=GEL_AVIS[val], value=val, variable=self.avis).pack(side="left",
+                                                                                                padx=(0, 10))
+                continue
+            self.vars[k] = tk.StringVar(value=str(v or ""))
+            e = ttk.Entry(f, textvariable=self.vars[k], width=10 if k not in ("phone", "email") else 34)
+            e.grid(row=r, column=1, sticky="w", padx=(10, 0), pady=3)
+            if k == "n":
+                e.focus_set()
+        ttk.Label(f, text="Alle Colli gleich. SMS-/E-Mail-Avis: GEL kündigt die Zustellung beim Empfänger an.\n"
+                          "Absender ist die Adresse zur GEL-Kundennummer.\n"
+                          "Nach dem Anlegen wird das Etikett (A6, je Colli eine Seite) geladen und\n"
+                          "die Sendungsnummer an Speed4Trade gemeldet.",
+                  foreground=C["muted"]).grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        b = ttk.Frame(f)
+        b.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(b, text="Bei GEL anlegen", command=lambda: self.ok(True)).pack(side="left")
+        ttk.Button(b, text="Nur vormerken", command=lambda: self.ok(False)).pack(side="left", padx=(6, 0))
+        ttk.Button(b, text="Abbrechen", command=self.destroy).pack(side="left", padx=(6, 0))
+        self.bind("<Return>", lambda e: self.ok(True))
+        self.bind("<Escape>", lambda e: self.destroy())
+        center_over(self, master)
+        self.grab_set()
+        self.wait_window()
+
+    def ok(self, send):
+        vals = {}
+        for k, label, hi in (("n", "Anzahl Colli", 99), ("kg", "Gewicht je Colli", 999), ("l", "Länge", 999),
+                             ("b", "Breite", 999), ("h", "Höhe", 999)):
+            v = self.vars[k].get().strip().replace(",", ".")
+            try:
+                x = float(v)
+            except ValueError:
+                x = 0
+            if not (0 < x <= hi):
+                messagebox.showerror(APP_NAME, f"{label}: bitte eine Zahl zwischen 1 und {hi}.", parent=self)
+                return
+            vals[k] = max(1, -(-int(x * 100) // 100))  # ganze kg/cm, aufgerundet
+        code = self.service.get().rsplit("(", 1)[-1].rstrip(")")
+        phone, email, avis = self.vars["phone"].get().strip(), self.vars["email"].get().strip(), self.avis.get()
+        if email and not EMAIL_RX.match(email):
+            messagebox.showerror(APP_NAME, "Die E-Mail-Adresse ist ungültig.", parent=self)
+            return
+        if avis == "sms" and not gel_phone(phone, self.o.country):
+            messagebox.showerror(APP_NAME, "Für das SMS-Avis bitte eine Mobilnummer eintragen.", parent=self)
+            return
+        if avis == "mail" and not email:
+            messagebox.showerror(APP_NAME, "Für das E-Mail-Avis bitte eine E-Mail-Adresse eintragen.", parent=self)
+            return
+        if avis == "sms" and not re.match(r"\+(49|43|41|352)?\s*0?1|\+(?!49)", gel_phone(phone, self.o.country)):
+            if not messagebox.askyesno(APP_NAME, "Die Nummer sieht nicht nach einer Mobilnummer aus – eine SMS kommt "
+                                                 "dann nicht an.\n\nTrotzdem SMS-Avis verwenden?", parent=self):
+                return
+        self.result = {"service": code, "send": send, "avis": avis, "phone": phone, "email": email,
+                       "colli": [[vals["kg"], vals["l"], vals["b"], vals["h"]] for _ in range(vals["n"])]}
+        self.destroy()
+
+
 class NewShipmentDialog(EditDialog):
     """Sendung von Hand erfassen: Referenz, Empfänger, Inhalt, Warenwert, Pakete und Gewicht."""
     FIELDS = ([("ref", "Referenz")] + EditDialog.FIELDS[:10] +
@@ -7140,7 +7562,7 @@ class ReturnDialog(EditDialog):
         self.destroy()
 
 
-SETTINGS_PAGES = ["Allgemein", "Absender", "Versand", "Sendcloud", "DHL", "Speed4Trade", "Arbeitsplätze",
+SETTINGS_PAGES = ["Allgemein", "Absender", "Versand", "Sendcloud", "DHL", "GEL", "Speed4Trade", "Arbeitsplätze",
                   "Darstellung"]
 
 
@@ -7175,7 +7597,8 @@ class SettingsDialog(tk.Toplevel):
         body.pack(fill="both", expand=True)
         self.pages = {}
         for name, build in zip(SETTINGS_PAGES, (self._p_general, self._p_sender, self._p_shipping, self._p_sendcloud,
-                                                self._p_dhl, self._p_s4t, self._p_network, self._p_colors)):
+                                                self._p_dhl, self._p_gel, self._p_s4t, self._p_network,
+                                                self._p_colors)):
             pg = ttk.Frame(body, style="Card.TFrame", padding=(28, 18, 28, 12))
             pg.place(x=0, y=0, relwidth=1, relheight=1)
             build(pg)
@@ -7397,6 +7820,25 @@ class SettingsDialog(tk.Toplevel):
             for w in side.winfo_children():
                 if isinstance(w, ttk.Label) and str(w.cget("style")) == "CardMuted.TLabel":
                     w.configure(wraplength=360)
+
+    def _p_gel(self, pg):
+        g = self._head(pg, "Zugang", "GEL Express Internetsendungserfassung (service.equicon.de). Das Passwort "
+                                     "bleibt auf diesem PC.", action=("Verbindung testen", self.test_gel), top=0)
+        self.gel_pw = tk.StringVar(value=self.cfg.gel_password)
+        self._row(g, "Depotnummer", self._var("gel_depot"), width=8)
+        self._row(g, "Kundennummer", self._var("gel_knr"), width=14)
+        self._row(g, "Benutzername", self._var("gel_user"))
+        self._row(g, "Passwort", self.gel_pw, show="•")
+        g = self._head(pg, "Vorgaben", "Für „Über GEL versenden…“ (Rechtsklick am Auftrag); im Dialog je Auftrag "
+                                       "änderbar. Das Etikett kommt als A6-PDF auf den Etikettendrucker.", top=18)
+        self._row(g, "Leistung", self._var("gel_service", "2"), width=8,
+                  note="2 = Express 48, O = Express 24, M = Express 12, P2 = Palettiert 48")
+        self._row(g, "Colli kg × L × B × H", self._var("gel_colli", "20x70x70x25"), width=16,
+                  note="je Colli, z. B. 20x70x70x25 (Radsatz: 4 Colli)")
+
+    def test_gel(self):
+        tmp = self._scratch()
+        self._busy_test(lambda: GEL(tmp).test(), "Anmeldung beim GEL-Portal erfolgreich.")
 
     def _p_s4t(self, pg):
         g = self._head(pg, "Verbindung", "Webservice von Speed4Trade CONNECT. Passwort und Benutzer bleiben auf "
@@ -7656,6 +8098,7 @@ class SettingsDialog(tk.Toplevel):
         cfg.set_dhl(self.dhl_key.get(), self.dhl_secret.get(), self.dhl_pw.get())
         cfg.dhl_track_password = self.track_pw.get()
         cfg.s4t_password = self.s4t_pw.get()
+        cfg.gel_password = self.gel_pw.get()
         cfg["s4t_cert_sha256"] = self.pin
         cfg["shared_dir"] = self.shared_dir.get().strip()
         cfg["storage_mode"] = self.store_mode.get()
@@ -7683,6 +8126,10 @@ class SettingsDialog(tk.Toplevel):
         billing = v("dhl_billing").replace(" ", "")
         if billing and not re.fullmatch(r"\w{10}\d{2}\w{2}", billing):
             return "DHL", "Die Abrechnungsnummer muss 14 Stellen haben (EKP + 01 + Teilnahme)."
+        if v("gel_service") not in dict(GEL_SERVICES):
+            return "GEL", "Leistung: 2, O, M oder P2."
+        if not parse_gel_colli(v("gel_colli")):
+            return "GEL", "Colli: vier ganze Zahlen kg × Länge × Breite × Höhe, z. B. 20x70x70x25."
         if not (v("s4t_status_id").isdigit() and v("s4t_mandator").isdigit()):
             return "Speed4Trade", "Auftragsstatus-ID und Mandant müssen Zahlen sein."
         if not all(x.isdigit() for x in re.split(r"[,;\s]+", v("s4t_status_extra")) if x):
