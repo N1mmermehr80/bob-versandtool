@@ -2345,10 +2345,15 @@ def print_pdf(pdf: bytes, owner_hwnd=0, printer="", ask=True, title="Labels", ou
             try:
                 for page in doc:
                     w_pt, h_pt = page.get_size()
+                    # Querformat auf Hochformat-Etikett (z. B. GEL: A6 quer, /Rotate 90) oder umgekehrt: um 90°
+                    # drehen, damit die Seite das Etikett ausfüllt statt verkleinert quer darauf zu liegen
+                    rot = 0
+                    if abs(w_pt - h_pt) > 1 and (w_pt > h_pt) != (hres / dpi_x > vres / dpi_y):
+                        rot, w_pt, h_pt = 270, h_pt, w_pt
                     # Pixel je Punkt so wählen, dass die Seite den bedruckbaren Bereich ausfüllt (Seitenverhältnis
                     # bleibt); bei ungleicher Auflösung X/Y streckt StretchDIBits die Höhe passend
                     s = min(hres / w_pt, vres / h_pt * dpi_x / dpi_y)
-                    bm = page.render(scale=s, prefer_bgrx=True)
+                    bm = page.render(scale=s, rotation=rot, prefer_bgrx=True)
                     bw, bh = bm.width, bm.height
                     dw, dh = bw, round(bh * dpi_y / dpi_x)
                     bih = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0)
