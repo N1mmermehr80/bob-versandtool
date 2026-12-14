@@ -3072,6 +3072,17 @@ class FolderBackend:
         """Auftragsdaten eines erledigten Auftrags (seit 1.0.19 gespeichert), sonst leer."""
         return self._read(self._path("ausgeblendet", ref)).get("data") or {}
 
+    def completed_since(self, since):
+        """Daten der Aufträge, die seit `since` (datetime) als erledigt aus der Liste genommen wurden."""
+        out, ts, iso = [], since.timestamp(), since.isoformat(timespec="seconds")
+        with os.scandir(self.dirs["ausgeblendet"]) as it:
+            for e in it:
+                if e.name.endswith(".json") and e.stat().st_mtime >= ts - 60:  # nur neue Dateien öffnen
+                    rec = self._read(e.path)
+                    if rec.get("kind") == "completed" and rec.get("data") and (rec.get("at") or "") >= iso:
+                        out.append(rec["data"])
+        return out
+
     def unhide(self, ref):
         try:
             os.remove(self._path("ausgeblendet", ref))
@@ -3402,6 +3413,11 @@ class DbBackend:
     def archived(self, ref):
         rows = self.db.select("versand_ausgeblendet", "select=data&ref=eq." + urllib.parse.quote(str(ref)))
         return (rows[0].get("data") if rows else None) or {}
+
+    def completed_since(self, since):
+        rows = self.db.select_all("versand_ausgeblendet", "data", "ref.asc",
+                                  "&kind=eq.completed&at=gte." + urllib.parse.quote(since.isoformat(timespec="seconds")))
+        return [r["data"] for r in rows if r.get("data")]
 
     def unhide(self, ref):
         self.db.rpc("versand_unhide", p_ref=ref)
@@ -6532,10 +6548,11 @@ class App(tk.Tk):
             return
         with_label = [o for o in self.orders if o.labels or (o.parcel_id and o.status in ("Label erstellt",
                                                                                          "bereits vorhanden"))]
-        if not with_label:
+        done_today = self._printed_today_archived()
+        if not with_label and not done_today:
             messagebox.showinfo(APP_NAME, "Es sind noch keine Labels vorhanden.")
             return
-        dlg = PrintDialog(self, with_label, self.cfg["label_paper"], self.cfg["pick_list"] == "1")
+        dlg = PrintDialog(self, with_label, self.cfg["label_paper"], self.cfg["pick_list"] == "1", done_today)
         if not dlg.result:
             return
         orders, paper, action, pick = dlg.result
@@ -6783,6 +6800,21 @@ class App(tk.Tk):
                 self._update_status(f"{opened} Rechnungs-Mail(s) als Outlook-Entwurf geöffnet.")
         if errors:
             messagebox.showwarning(APP_NAME, "Hinweise zum Rechnungsversand:\n\n" + "\n".join(errors[:15]))
+
+    def _printed_today_archived(self):
+        """Heute gedruckte Aufträge, die schon als erledigt aus der Liste genommen wurden (für eine nachträgliche
+        Pickliste). Fehler beim Lesen des Archivs sind hier egal – dann gibt es die Auswahl eben nicht."""
+        if BACKEND is None or not hasattr(BACKEND, "completed_since"):
+            return []
+        today = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        stamp, known = today.strftime("%d.%m."), {o.ref for o in self.orders}
+        try:
+            data = BACKEND.completed_since(today)
+        except Exception as e:
+            merke(f"Archiv für die Pickliste nicht lesbar: {e}")
+            return []
+        return [Order.from_dict(d) for d in data
+                if str(d.get("printed") or "").startswith(stamp) and d.get("ref") not in known]
 
     def print_pick_list(self, orders, action="print"):
         """Pickliste (A4) zu den Aufträgen drucken bzw. als PDF öffnen. Fehler hier blockieren den Labeldruck nicht."""
@@ -7479,10 +7511,11 @@ class ScanDialog(tk.Toplevel):
 
 
 class PrintDialog(tk.Toplevel):
-    def __init__(self, master, orders, paper, pick=False):
+    def __init__(self, master, orders, paper, pick=False, done_today=()):
         super().__init__(master)
         self.result = None
         self.orders = orders
+        self.pick_only = set()  # Auswahlen, für die nur die Pickliste geht (erledigte Aufträge aus dem Archiv)
         self.title("Labels drucken")
         self.resizable(False, False)
         self.transient(master)
@@ -7494,12 +7527,18 @@ class PrintDialog(tk.Toplevel):
         current = [master.orders[int(focus)]] if focus and master.orders[int(focus)] in orders else []
         self.choices = [("Alle noch nicht gedruckten", unprinted), ("Erneut drucken: alle Labels", orders)]
         # Sammeldrucke von heute einzeln anbieten (z. B. Pickliste dazu vergessen); printed = "TT.MM. HH:MM"
-        today, batches = dt.datetime.now().strftime("%d.%m."), {}
-        for o in orders:
+        # Erledigte (schon aus der Liste genommene) Aufträge kommen aus dem Archiv dazu – dafür nur die Pickliste
+        today, batches, archived = dt.datetime.now().strftime("%d.%m."), {}, {o.ref for o in done_today}
+        for o in list(orders) + list(done_today):
             if o.printed.startswith(today):
                 batches.setdefault(o.printed, []).append(o)
         for stamp in sorted(batches, reverse=True)[:4]:
-            self.choices.insert(-1, (f"Sammeldruck heute {stamp[len(today):].strip()}", batches[stamp]))
+            lst = batches[stamp]
+            label = f"Sammeldruck heute {stamp[len(today):].strip()}"
+            if any(o.ref in archived for o in lst):
+                label += " (erledigt, nur Pickliste)"
+                self.pick_only.add(label)
+            self.choices.insert(-1, (label, lst))
         if current:
             self.choices.insert(1, (f"Nur markierte Zeile ({current[0].ref})", current))
         if checked:
@@ -7561,8 +7600,12 @@ class PrintDialog(tk.Toplevel):
         if self.choice.get() < 0:
             messagebox.showinfo(APP_NAME, "Bitte auswählen, welche Labels gedruckt werden sollen.", parent=self)
             return
-        lst = self.choices[self.choice.get()][1]
+        label, lst = self.choices[self.choice.get()]
         if not lst:
+            return
+        if label in self.pick_only and action != "picklist":
+            messagebox.showinfo(APP_NAME, "Diese Aufträge sind schon erledigt. Dafür lässt sich nur die Pickliste "
+                                          "drucken – bitte „Nur Pickliste“ wählen.", parent=self)
             return
         self.result = (lst, self.paper.get(), action, self.pick.get())
         self.destroy()
