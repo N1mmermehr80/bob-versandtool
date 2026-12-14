@@ -7493,6 +7493,13 @@ class PrintDialog(tk.Toplevel):
         focus = master.tree.focus()
         current = [master.orders[int(focus)]] if focus and master.orders[int(focus)] in orders else []
         self.choices = [("Alle noch nicht gedruckten", unprinted), ("Erneut drucken: alle Labels", orders)]
+        # Sammeldrucke von heute einzeln anbieten (z. B. Pickliste dazu vergessen); printed = "TT.MM. HH:MM"
+        today, batches = dt.datetime.now().strftime("%d.%m."), {}
+        for o in orders:
+            if o.printed.startswith(today):
+                batches.setdefault(o.printed, []).append(o)
+        for stamp in sorted(batches, reverse=True)[:4]:
+            self.choices.insert(-1, (f"Sammeldruck heute {stamp[len(today):].strip()}", batches[stamp]))
         if current:
             self.choices.insert(1, (f"Nur markierte Zeile ({current[0].ref})", current))
         if checked:
