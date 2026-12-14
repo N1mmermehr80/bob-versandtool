@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import deque
 from xml.sax.saxutils import escape as xml_escape
 import tkinter as tk
@@ -111,6 +113,7 @@ DEFAULTS = {
     "printer_a6": "",          # zuletzt gewählter Drucker je Format (pro PC)
     "printer_a4": "",
     "pick_list": "0",          # beim Sammeldruck eine Pickliste (A4) mit ausgeben
+    "stock_file": "",          # Lagerstand-Liste aus dem DMS (.xls/.xlsx/.csv) mit Lagerorten für die Pickliste
     "save_label_pdf": "0",
     "label_dir": "",
     # Speed4Trade CONNECT (Webservice) – ebenfalls firmenspezifisch, daher leer
@@ -148,7 +151,8 @@ SHARED_SETTINGS = ("default_weight_kg", "shipping_option_de", "shipping_option_e
                    "sender_house_number", "sender_postal_code", "sender_city", "sender_country", "use_history",
                    "s4t_host", "s4t_cert_sha256", "s4t_tag", "s4t_status_id", "s4t_status_extra", "s4t_mandator", "s4t_report",
                    "carrier", "dhl_sandbox", "dhl_billing", "dhl_profile", "dhl_print_format",
-                   "dhl_return_receiver", "dhl_return_billing", "gel_depot", "gel_knr", "gel_service", "gel_colli")
+                   "dhl_return_receiver", "dhl_return_billing", "gel_depot", "gel_knr", "gel_service", "gel_colli",
+                   "stock_file")
 REQUIRED_SENDER = (("sender_company", "Absender Firma"), ("sender_street", "Absender Straße"),
                    ("sender_house_number", "Absender Hausnr."), ("sender_postal_code", "Absender PLZ"),
                    ("sender_city", "Absender Ort"), ("sender_country", "Absender Land"),
@@ -2442,6 +2446,253 @@ def merge_pdfs(parts, target):
     return len(w.pages)
 
 
+# --------------------------------------------------------------------------- Lagerorte (Lagerstand-Liste aus dem DMS)
+
+def _cfb_workbook(data):
+    """Den Workbook-Stream aus einer OLE-Verbunddatei (Excel 97–2003, .xls) holen."""
+    if data[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        raise ValueError("keine Excel-97-Datei (.xls)")
+    ssz, mssz = 1 << struct.unpack_from("<H", data, 30)[0], 1 << struct.unpack_from("<H", data, 32)[0]
+    nfat, dir_start, cutoff, mfat_start, _nmfat, difat_next, ndifat = struct.unpack_from("<II4xIIIII", data, 44)
+    per = ssz // 4
+
+    def sec(i):
+        return data[512 + i * ssz: 512 + (i + 1) * ssz]
+
+    difat = list(struct.unpack_from("<109I", data, 76))
+    for _ in range(ndifat):
+        vals = struct.unpack(f"<{per}I", sec(difat_next))
+        difat += vals[:-1]
+        difat_next = vals[-1]
+    fat = []
+    for f in difat[:nfat]:
+        fat += struct.unpack(f"<{per}I", sec(f))
+
+    def chain(start, table):
+        out, seen = [], set()
+        while start < 0xFFFFFFFA and start < len(table) and start not in seen:
+            seen.add(start)
+            out.append(start)
+            start = table[start]
+        return out
+
+    dirs = b"".join(sec(i) for i in chain(dir_start, fat))
+    entries = []
+    for off in range(0, len(dirs) - 127, 128):
+        e = dirs[off:off + 128]
+        nlen = struct.unpack_from("<H", e, 64)[0]
+        entries.append((e[:max(0, nlen - 2)].decode("utf-16-le", "replace"), e[66],
+                        struct.unpack_from("<I", e, 116)[0], struct.unpack_from("<I", e, 120)[0]))
+    for name, typ, start, size in entries:
+        if typ == 2 and name.lower() in ("workbook", "book"):
+            if size < cutoff:  # kleine Streams liegen im Mini-Stream
+                mfat = []
+                for i in chain(mfat_start, fat):
+                    mfat += struct.unpack(f"<{per}I", sec(i))
+                mini = b"".join(sec(i) for i in chain(entries[0][2], fat))
+                return b"".join(mini[i * mssz:(i + 1) * mssz] for i in chain(start, mfat))[:size]
+            return b"".join(sec(i) for i in chain(start, fat))[:size]
+    raise ValueError("Excel-Datei enthält kein Arbeitsblatt")
+
+
+def _biff_rk(v):
+    n = (v >> 2) if v & 2 else struct.unpack("<d", struct.pack("<Q", (v & 0xFFFFFFFC) << 32))[0]
+    return n / 100 if v & 1 else n
+
+
+def _biff_sst(chunks):
+    """Gemeinsame Zeichenfolgen (SST samt CONTINUE-Datensätzen) lesen."""
+    st = {"c": 0, "p": 8}
+
+    def take(n):
+        res = b""
+        while n:
+            c = chunks[st["c"]]
+            if st["p"] >= len(c):
+                st["c"], st["p"] = st["c"] + 1, 0
+                continue
+            part = c[st["p"]:st["p"] + n]
+            st["p"] += len(part)
+            n -= len(part)
+            res += part
+        return res
+
+    def chars(cnt, high):
+        s = ""
+        while cnt:
+            c = chunks[st["c"]]
+            if st["p"] >= len(c):  # Zeichen laufen im nächsten CONTINUE weiter, dort mit neuem Kennbyte
+                st["c"] += 1
+                high, st["p"] = chunks[st["c"]][0] & 1, 1
+                continue
+            w = 2 if high else 1
+            k = min(cnt, (len(c) - st["p"]) // w)
+            s += c[st["p"]:st["p"] + k * w].decode("utf-16-le" if high else "latin-1")
+            st["p"] += k * w
+            cnt -= k
+        return s
+
+    out = []
+    try:
+        for _ in range(struct.unpack_from("<I", chunks[0], 4)[0]):
+            cnt, flags = struct.unpack("<HB", take(3))
+            runs = struct.unpack("<H", take(2))[0] if flags & 8 else 0
+            ext = struct.unpack("<I", take(4))[0] if flags & 4 else 0
+            out.append(chars(cnt, flags & 1))
+            take(4 * runs + ext)
+    except (IndexError, struct.error):
+        pass  # beschädigt/abgeschnitten: was gelesen ist, reicht
+    return out
+
+
+def read_xls(data):
+    """Erstes Arbeitsblatt einer .xls-Datei (BIFF8) als Liste von Zeilen (Texte/Zahlen)."""
+    wb = _cfb_workbook(data)
+    sst, sst_chunks, cells, pos, in_sheet, last = None, None, {}, 0, False, None
+    while pos + 4 <= len(wb):
+        rid, ln = struct.unpack_from("<HH", wb, pos)
+        rec = wb[pos + 4:pos + 4 + ln]
+        pos += 4 + ln
+        if rid == 0x00FC:
+            sst_chunks = [rec]
+        elif rid == 0x003C and last in (0x00FC, 0x003C) and sst_chunks is not None:
+            sst_chunks.append(rec)
+            continue
+        if sst_chunks is not None and rid != 0x00FC and sst is None:
+            sst = _biff_sst(sst_chunks)
+        last = rid
+        if rid == 0x0809 and len(rec) >= 4 and struct.unpack_from("<H", rec, 2)[0] == 0x10:
+            in_sheet = True
+        elif rid == 0x000A and in_sheet:
+            break
+        elif not in_sheet or len(rec) < 6:
+            continue
+        row, col = struct.unpack_from("<HH", rec)
+        if rid == 0x00FD:  # LABELSST
+            i = struct.unpack_from("<I", rec, 6)[0]
+            cells[row, col] = sst[i] if sst and i < len(sst) else ""
+        elif rid in (0x0204, 0x00D6):  # LABEL, RSTRING
+            cnt, flags = struct.unpack_from("<HB", rec, 6)
+            cells[row, col] = rec[9:9 + cnt * (2 if flags & 1 else 1)].decode(
+                "utf-16-le" if flags & 1 else "latin-1", "replace")
+        elif rid == 0x0203:  # NUMBER
+            cells[row, col] = struct.unpack_from("<d", rec, 6)[0]
+        elif rid == 0x027E:  # RK
+            cells[row, col] = _biff_rk(struct.unpack_from("<i", rec, 6)[0])
+        elif rid == 0x00BD:  # MULRK
+            for k in range((len(rec) - 6) // 6):
+                cells[row, col + k] = _biff_rk(struct.unpack_from("<i", rec, 6 + 6 * k)[0])
+    if not cells:
+        return []
+    rows = [[""] * (max(c for _, c in cells) + 1) for _ in range(max(r for r, _ in cells) + 1)]
+    for (r, c), v in cells.items():
+        rows[r][c] = v
+    return rows
+
+
+def read_xlsx(data):
+    """Erstes Arbeitsblatt einer .xlsx-Datei als Liste von Zeilen."""
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    z = zipfile.ZipFile(io.BytesIO(data))
+    names = z.namelist()
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        shared = ["".join(t.text or "" for t in si.iter(ns + "t"))
+                  for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(ns + "si")]
+    sheet = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))[0]
+    rows = []
+    for r in ET.fromstring(z.read(sheet)).iter(ns + "row"):
+        cur = []
+        for c in r.iter(ns + "c"):
+            ref = re.match(r"[A-Z]+", c.get("r", ""))
+            if ref:
+                idx = 0
+                for ch in ref.group():
+                    idx = idx * 26 + ord(ch) - 64
+                cur += [""] * (idx - 1 - len(cur))
+            v, t = c.find(ns + "v"), c.get("t")
+            if t == "inlineStr":
+                val = "".join(x.text or "" for x in c.iter(ns + "t"))
+            elif v is None:
+                val = ""
+            elif t == "s":
+                val = shared[int(v.text)]
+            elif t in ("str", "b", "e"):
+                val = v.text or ""
+            else:
+                val = _num(v.text)
+                val = v.text if val is None else val
+            cur.append(val)
+        rows.append(cur)
+    return rows
+
+
+def _cell_text(v):
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() else f"{v:g}"
+    return " ".join(str(v).split())
+
+
+class StockLocations:
+    """Lagerorte je Teilenummer aus der Lagerstand-Liste des DMS (Spalten Ersatzteilnummer, Hauptlager,
+    Sublager; .xls, .xlsx oder .csv). Zuordnung zur S4T-Artikelnummer auch ohne Markenkürzel („… TO“, „-BULK“)."""
+    PART_COLS = ("ersatzteilnummer", "teilenummer", "artikelnummer", "teilenr", "artikelnr", "sku")
+    MAIN_COLS = ("hauptlager", "lagerort", "lagerplatz")
+    SUB_COLS = ("sublager", "unterlager")
+
+    def __init__(self, path):
+        self.path, self.places = path, {}
+        self.stamp = dt.datetime.fromtimestamp(os.path.getmtime(path))
+        data = open(path, "rb").read()
+        ext = os.path.splitext(path)[1].lower()
+        if data[:2] == b"PK":
+            rows = read_xlsx(data)
+        elif data[:4] == b"\xd0\xcf\x11\xe0":
+            rows = read_xls(data)
+        elif ext in (".csv", ".txt"):
+            text = data.decode("utf-8-sig") if data[:3] == b"\xef\xbb\xbf" else data.decode("cp1252", "replace")
+            rows = list(csv.reader(io.StringIO(text), delimiter=";" if text.count(";") >= text.count(",") else ","))
+        else:
+            raise ValueError("unbekanntes Dateiformat (erwartet .xls, .xlsx oder .csv)")
+        key = lambda v: re.sub(r"[^a-z]", "", _cell_text(v).lower())
+        for h, head in enumerate(rows[:20]):
+            names = [key(v) for v in head]
+            find = lambda opts: next((names.index(o) for o in opts if o in names), None)
+            part, main, sub = find(self.PART_COLS), find(self.MAIN_COLS), find(self.SUB_COLS)
+            if part is not None and main is not None:
+                break
+        else:
+            raise ValueError("Spalten „Ersatzteilnummer“ und „Hauptlager“ nicht gefunden")
+        for r in rows[h + 1:]:
+            get = lambda i: _cell_text(r[i]) if i is not None and i < len(r) else ""
+            nr, place = get(part).upper(), "/".join(p for p in (get(main), get(sub)) if p)
+            if nr and place:
+                self.places.setdefault(nr, place)
+                self.places.setdefault(nr.replace(" ", ""), place)
+
+    def lookup(self, sku):
+        s = " ".join(str(sku or "").upper().split())
+        if not s:
+            return ""
+        for cand in (s, s.replace(" ", ""), s.split(" ")[0], s.split("-")[0].strip()):
+            if cand in self.places:
+                return self.places[cand]
+        return ""
+
+
+_STOCK_CACHE = {}
+
+
+def stock_locations(path):
+    """Lagerstand-Liste laden (zwischengespeichert, neu gelesen sobald sich die Datei ändert)."""
+    st = os.stat(path)
+    sig = (path, st.st_mtime_ns, st.st_size)
+    if sig not in _STOCK_CACHE:
+        _STOCK_CACHE.clear()
+        _STOCK_CACHE[sig] = StockLocations(path)
+    return _STOCK_CACHE[sig]
+
+
 # --------------------------------------------------------------------------- Pickliste (A4, ohne Zusatzbibliothek)
 
 # Zeichenbreiten Helvetica (1/1000 em) für ASCII 32–126, Umlaute separat; reicht zum Kürzen langer Texte
@@ -2501,9 +2752,11 @@ def _natkey(s):
     return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"(\d+)", s.upper())]
 
 
-def pick_list_pdf(orders, stamp, user=""):
+def pick_list_pdf(orders, stamp, user="", stock=None, stock_note=""):
     """Pickliste zu einem Sammeldruck: alle Artikel zusammengefasst (Gesamtmenge je Artikel zum Holen aus dem
-    Lager, nach Artikelnummer sortiert)."""
+    Lager). Mit Lagerstand-Liste (`stock`, StockLocations) steht der Lagerort dabei und die Liste ist nach Lagerort
+    sortiert (Laufweg), Artikel ohne Lagerort am Ende; sonst nach Artikelnummer. `stock_note`: Hinweis unter der
+    Überschrift (z. B. Stand der Liste oder warum sie fehlt)."""
     W, H, M = 595.28, 841.89, 36
     pages, ops = [], []
     y = 0.0
@@ -2538,18 +2791,31 @@ def pick_list_pdf(orders, stamp, user=""):
     for o in orders:
         for i in o.items:
             key = (i["sku"] or i["name"]).strip().upper()
-            a = agg.setdefault(key, {"sku": i["sku"], "name": i["name"], "qty": 0, "refs": []})
+            a = agg.setdefault(key, {"sku": i["sku"], "name": i["name"], "qty": 0, "refs": [],
+                                     "place": stock.lookup(i["sku"]) if stock else ""})
             a["qty"] += i["qty"]
             a["name"] = a["name"] or i["name"]
             if o.ref not in a["refs"]:
                 a["refs"].append(o.ref)
-    rows = sorted(agg.values(), key=lambda a: _natkey(a["sku"] or "~" + a["name"]))
+    skukey = lambda a: _natkey(a["sku"] or "~" + a["name"])
+    if stock:
+        rows = sorted(agg.values(), key=lambda a: (not a["place"], _natkey(a["place"]), skukey(a)))
+    else:
+        rows = sorted(agg.values(), key=skukey)
     total = sum(a["qty"] for a in rows)
     new_page()
     text(M, y, f"Aus dem Lager holen: {len(rows)} Artikel, {total:g} Stück, {len(orders)} Aufträge", 11, True)
     y -= 22
-    cx = [M + 4, M + 22, M + 70, M + 200, M + 400]  # Haken, Menge, Artikelnummer, Bezeichnung, Aufträge
-    cols1 = list(zip(cx, ["", "Menge", "Artikelnummer", "Bezeichnung", "Aufträge"]))
+    if stock_note:
+        text(M, y + 8, _fit(stock_note, W - 2 * M, 8), 8)
+        y -= 6
+    if stock:  # Haken, Menge, Lagerort, Artikelnummer, Bezeichnung, Aufträge
+        cx = [M + 4, M + 22, M + 62, M + 132, M + 250, M + 405]
+        cols1 = list(zip(cx, ["", "Menge", "Lagerort", "Artikelnummer", "Bezeichnung", "Aufträge"]))
+    else:  # Haken, Menge, Artikelnummer, Bezeichnung, Aufträge
+        cx = [M + 4, M + 22, M + 70, M + 200, M + 400]
+        cols1 = list(zip(cx, ["", "Menge", "Artikelnummer", "Bezeichnung", "Aufträge"]))
+    c_sku, c_name, c_refs = cx[-3], cx[-2], cx[-1]
     header(cols1)
     def wrap_refs(refs, width):
         """Alle Auftragsnummern, auf so viele Zeilen umbrochen wie nötig (nie abgekürzt)."""
@@ -2564,7 +2830,7 @@ def pick_list_pdf(orders, stamp, user=""):
         return lines
 
     for a in rows:
-        refs = wrap_refs(a["refs"], W - M - cx[4])
+        refs = wrap_refs(a["refs"], W - M - c_refs)
         extra = 10 * (len(refs) - 1)  # jede weitere Zeile Auftragsnummern macht die Zeile höher
         need(16 + extra)
         if y > H - M - 40:  # neue Seite: Kopfzeile wiederholen
@@ -2576,10 +2842,12 @@ def pick_list_pdf(orders, stamp, user=""):
             ops.append(f"BT 1 g /F2 11 Tf {cx[1]:.1f} {y:.1f} Td {_pdf_str(qty)} Tj ET 0 g")
         else:
             text(cx[1], y, qty, 10, True)
-        text(cx[2], y, _fit(a["sku"] or "–", cx[3] - cx[2] - 6, 10, True), 10, True)
-        text(cx[3], y, _fit(a["name"], cx[4] - cx[3] - 6, 9), 9)
+        if stock:
+            text(cx[2], y, _fit(a["place"] or "–", c_sku - cx[2] - 6, 10, True), 10, True)
+        text(c_sku, y, _fit(a["sku"] or "–", c_name - c_sku - 6, 10, True), 10, True)
+        text(c_name, y, _fit(a["name"], c_refs - c_name - 6, 9), 9)
         for k, line in enumerate(refs):
-            text(cx[4], y - 10 * k, line, 8)
+            text(c_refs, y - 10 * k, line, 8)
         ops.append(f"0.85 G 0.4 w {M} {y - 5 - extra:.1f} m {W - M:.1f} {y - 5 - extra:.1f} l S 0 G")
         y -= 16 + extra
 
@@ -6522,7 +6790,16 @@ class App(tk.Tk):
         try:
             target = os.path.join(PRINT_DIR, f"pickliste_{now:%Y%m%d_%H%M%S}.pdf")
             os.makedirs(PRINT_DIR, exist_ok=True)
-            pdf = pick_list_pdf(orders, now.strftime("%d.%m.%Y %H:%M"), USER)
+            stock, note = None, ""
+            path = self.cfg["stock_file"].strip()
+            if path:
+                try:
+                    stock = stock_locations(path)
+                    note = f"Lagerorte aus {os.path.basename(path)}, Stand {stock.stamp:%d.%m.%Y %H:%M}"
+                except Exception as e:  # Pickliste trotzdem drucken, nur ohne Lagerorte
+                    note = f"Lagerorte fehlen – Lagerstand-Datei nicht lesbar: {e}"
+                    merke(f"Lagerstand-Datei {path}: {e}")
+            pdf = pick_list_pdf(orders, now.strftime("%d.%m.%Y %H:%M"), USER, stock, note)
             with open(target, "wb") as f:
                 f.write(pdf)
         except Exception as e:
@@ -7664,6 +7941,17 @@ class SettingsDialog(tk.Toplevel):
                 var.set(os.path.normpath(d))
         ttk.Button(f, text="Durchsuchen…", command=pick).pack(side="left", padx=(6, 0))
 
+    def _file(self, g, var, types, width=60):
+        r = g.grid_size()[1]
+        f = ttk.Frame(g, style="Card.TFrame")
+        f.grid(row=r, column=0, columnspan=3, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=var, width=width).pack(side="left")
+        def pick():
+            d = filedialog.askopenfilename(parent=self, filetypes=types)
+            if d:
+                var.set(os.path.normpath(d))
+        ttk.Button(f, text="Durchsuchen…", command=pick).pack(side="left", padx=(6, 0))
+
     def _cards(self, parent, var, options, on_pick=None):
         """Auswahl als Kacheln: options = [(Wert, Titel, Beschreibung)]."""
         row = ttk.Frame(parent, style="Card.TFrame")
@@ -7732,6 +8020,10 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(g, text="A4 gilt für Labels im A4-Format und die Pickliste.", style="CardMuted.TLabel").grid(
             row=g.grid_size()[1], column=1, sticky="w")
         self._check(g, "print_direct", "Ohne Druckdialog direkt auf diese Drucker drucken (leer = Windows-Standarddrucker)")
+        ttk.Label(g, text="Lagerstand-Datei mit Lagerorten für die Pickliste (aus dem DMS, .xls/.xlsx/.csv; "
+                          "gilt für alle Arbeitsplätze, daher am besten im Netzlaufwerk):",
+                  style="Card.TLabel").grid(row=g.grid_size()[1], column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self._file(g, self._var("stock_file"), [("Lagerstand", "*.xls *.xlsx *.csv"), ("Alle Dateien", "*.*")])
         self._check(g, "save_label_pdf", "Label-PDFs zusätzlich in diesen Ordner kopieren:")
         self._folder(g, self._var("label_dir"))
         g = self._head(pg, "Protokoll", f"Einstellungen und Protokoll dieses Arbeitsplatzes liegen in {APP_DIR}",
