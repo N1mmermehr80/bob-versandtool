@@ -126,6 +126,8 @@ Ohne Server und ohne Adminrechte: Die Liste liegt in einem **Netzwerkordner**, a
 
 Alternativ zum Netzwerkordner kann die gemeinsame Liste in einer Datenbank (Supabase) liegen. Dann braucht kein PC ein Netzlaufwerk. Adresse und öffentlicher Schlüssel (anon) der Datenbank sind nicht im Programm hinterlegt, sondern werden unter Einstellungen → Arbeitsplätze eingetragen.
 
+**Umsatz-Datenbank (S4T-Umsatz):** Im Datenbank-Modus mit Speed4Trade-Anbindung überträgt der Order Desk im Hintergrund Wert und Status geänderter Aufträge (ohne Personendaten) in die Tabelle `s4t_auftraege` – Grundlage für https://bob-db.fix-das.de/umsatz. Die Datenbank sorgt dafür, dass höchstens alle 15 Minuten ein PC abgleicht. Nichts einzurichten; Fehler stehen im Ereignisprotokoll („Fehler melden“). Details: Repo `s4t-umsatz`.
+
 **Einrichten** (an jedem PC einmal): **Einstellungen → Arbeitsplätze → Datenbank** wählen, **Mit Microsoft anmelden** (der Browser öffnet sich), speichern. Das Tool startet neu. Unten links steht „Gemeinsame Liste (Datenbank) · angemeldet als <Name>“.
 
 - **Zugang:** nur Microsoft-Konten, die ein Administrator in der Tabelle `versand_benutzer` freigeschaltet hat. Die Anmeldung bleibt gespeichert (verschlüsselt für den Windows-Benutzer).

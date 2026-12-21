@@ -1982,6 +1982,75 @@ def s4t_record(x):
             "packets": [p for p in packets if p["tracking"] or p["date"]], "order": shared_data(o)}
 
 
+def s4t_umsatz_row(x):
+    """fetchOrders-<order> → Zeile für die Umsatz-Datenbank (Tabelle s4t_auftraege, Projekt S4T-Umsatz):
+    nur Wert, Status und Kanal, keine Personendaten. Umsatz = Warenwert (Artikel abzüglich stornierter Mengen und
+    Rabatte); Serviceleistungen (Typ 3) und Versand getrennt, Retouren (Typ 4) nicht. Gleiche Regeln wie
+    s4t_abholer.py im Repo s4t-umsatz."""
+    t = lambda el, tag: (el.findtext(tag) or "").strip()
+    sid = int(t(x, "order_status/order_status_id") or 0)
+    if sid in (130, 995) or (sid == 240 and s4t_shop_open(x)):
+        gruppe = "offen"
+    elif sid == 990:
+        gruppe = "storniert"
+    else:
+        gruppe = "abgeschlossen"
+    ware = leistung = 0.0
+    positionen = 0
+    for it in x.findall("order_items/order_item"):
+        art = t(it, "type") or "0"
+        menge = (_num(t(it, "quantity")) or 0) - (_num(t(it, "canceled_quantity")) or 0)
+        if menge <= 0 or art == "4":
+            continue
+        preis = _num(t(it, "price")) or 0.0
+        if art == "3":
+            leistung += preis * menge
+        elif art in ("1", "2") or preis < 0:
+            ware -= abs(preis) * menge
+        else:
+            ware += preis * menge
+            positionen += 1
+    return {"id": int(t(x, "order_id")), "nummer": t(x, "order_number"), "datum": t(x, "order_date") or None,
+            "status_id": sid, "status": S4T_STATUS_DE.get(sid, t(x, "order_status/order_status_identifier") or str(sid)),
+            "gruppe": gruppe, "kanal": t(x, "sub_channel/sub_channel_identifier"),
+            "konto": t(x, "account/account_identifier"), "zahlart": t(x, "payment_method/payment_method_identifier"),
+            "abholung": s4t_pickup(x), "warenwert": round(ware, 2), "leistungen": round(leistung, 2),
+            "versand": round(_num(t(x, "shipping_charge")) or 0.0, 2), "positionen": positionen,
+            "geaendert": t(x, "last_changed_at") or None}
+
+
+def umsatz_sync(cfg, db):
+    """Ein Abgleich für die Umsatz-Datenbank, wenn dieser PC dran ist (die Datenbank vergibt höchstens alle
+    15 Minuten eine Sperre an einen PC). Rückgabe: (Art, Anzahl) oder None, wenn nichts zu tun war."""
+    job = db.rpc("s4t_sync_beginnen")
+    if not job:
+        return None
+    start, n = job["start"], 0
+    try:
+        if job["art"] == "nachkontrolle" or not job.get("seit"):
+            flt = (f'<order_date from_date="{_s4t_time(dt.datetime.now() - dt.timedelta(days=ALL_DAYS))}" '
+                   'allow_null="false"/>')
+        else:
+            seit = dt.datetime.fromisoformat(job["seit"])
+            flt = f'<last_changed from_date="{seit.astimezone().isoformat(timespec="seconds")}"/>'
+        rows = []
+        for x in S4T(cfg).fetch_filtered(flt):
+            try:
+                rows.append(s4t_umsatz_row(x))
+            except Exception as e:
+                merke(f"Umsatz-Abgleich: Auftrag {x.findtext('order_number')} übersprungen ({e!r})")
+        for k in range(0, len(rows), 500):
+            n += db.rpc("s4t_sync_schreiben", p_auftraege=rows[k:k + 500]) or 0
+        db.rpc("s4t_sync_fertig", p_start=start, p_geschrieben=n)
+        return job["art"], n
+    except Exception as e:
+        try:
+            db.rpc("s4t_sync_fertig", p_start=start, p_geschrieben=n, p_fehler=f"{type(e).__name__}: {e}"[:500])
+        except Exception:
+            pass
+        raise
+
+
 def record_order(rec):
     """Auftrag des Tools aus einem Datensatz der Ansicht (für Rechnung, Retoure, neue Sendung)."""
     o = Order.from_dict(rec["order"])
@@ -4338,6 +4407,8 @@ class App(tk.Tk):
             self.after(8000, self._apply_history_cached)  # Erfahrungswerte laden, Sendcloud-Import ergänzen
         self._s4t_running = False
         self.after(3000, self._s4t_tick)
+        self._umsatz_running = False
+        self.after(20000, self._umsatz_tick)
         if self.cfg.carrier_missing:
             self.after(300, lambda: (messagebox.showinfo(APP_NAME, "Bitte zuerst die Zugangsdaten für den Versand in den "
                                                                     "Einstellungen hinterlegen."), self.settings()))
@@ -5208,6 +5279,25 @@ class App(tk.Tk):
                     self.q.put(("s4t_auto", e))
             threading.Thread(target=run, daemon=True).start()
         self.after(S4T_INTERVAL_MS, self._s4t_tick)
+
+    def _umsatz_tick(self):
+        """Alle 5 Minuten fragen, ob dieser PC den Abgleich für die Umsatz-Datenbank machen soll (nur im
+        Datenbank-Modus mit Speed4Trade-Anbindung). Läuft still im Hintergrund, Fehler nur ins Ereignisprotokoll."""
+        if is_db() and self.cfg.s4t_ready and not self._umsatz_running:
+            self._umsatz_running = True
+            db = BACKEND.db
+
+            def run():
+                try:
+                    r = umsatz_sync(self.cfg, db)
+                    if r:
+                        merke(f"Umsatz-Abgleich ({r[0]}): {r[1]} Aufträge übertragen")
+                except Exception as e:
+                    merke(f"Umsatz-Abgleich fehlgeschlagen: {e}", traceback.format_exc())
+                finally:
+                    self._umsatz_running = False
+            threading.Thread(target=run, daemon=True).start()
+        self.after(S4T_INTERVAL_MS, self._umsatz_tick)
 
     def _s4t_auto(self, result):
         self._s4t_running = False
