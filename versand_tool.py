@@ -383,6 +383,7 @@ class Order:
         self.gel_service = ""        # GEL-Leistung (z. B. "2" = Express 48)
         self.gel_colli = []          # GEL-Colli: [[kg, Länge, Breite, Höhe], …] in ganzen kg/cm
         self.gel_avis = ""           # GEL-Avis: "" = keins, "sms" (Avis-Typ 20) oder "mail" (Avis-Typ 21)
+        self.gel_paletten = 0        # GEL: Anzahl Europaletten im Tausch (Spalte 23 FP), 0 = kein Tausch
 
     def to_dict(self):
         return dict(self.__dict__)
@@ -1190,6 +1191,13 @@ def parse_gel_colli(text):
 
 
 GEL_AVIS = {"": "kein Avis", "sms": "SMS-Avis", "mail": "E-Mail-Avis"}
+GEL_PALETTEN_MAX = 99
+
+
+def gel_paletten_text(n):
+    """„2 Europaletten im Tausch“ / „kein Palettentausch“."""
+    n = int(n or 0)
+    return "kein Palettentausch" if n <= 0 else f"{n} Europalette{'n' if n != 1 else ''} im Tausch"
 GEL_DIAL = {"DE": "49", "AT": "43", "CH": "41", "LU": "352"}
 
 
@@ -1244,6 +1252,11 @@ def gel_line(o: Order, colli, service):
             raise GELError("Für das " + GEL_AVIS[o.gel_avis] + " fehlt eine gültige "
                            + ("Mobilnummer" if o.gel_avis == "sms" else "E-Mail-Adresse"))
         c[19], c[34], c[37] = "A", _gel_text(target, 100), "20" if o.gel_avis == "sms" else "21"
+    paletten = int(o.gel_paletten or 0)
+    if not 0 <= paletten <= GEL_PALETTEN_MAX:
+        raise GELError(f"Anzahl Europaletten im Tausch ungültig ({paletten})")
+    if paletten:
+        c[22] = str(paletten)                      # FP: Anzahl Europaletten, die im Tausch mitgebracht werden
     c[35] = _gel_text(gel_phone(o.phone, o.country) or (o.email if EMAIL_RX.match(o.email or "") else ""), 40)
     c[36] = "|".join(f"|{int(kg)}|{int(l)}|{int(b)}|{int(h)}" for kg, l, b, h in colli)
     return ";".join(c)
@@ -4973,7 +4986,9 @@ class App(tk.Tk):
                     ("\nWert\t", "muted"), (fmt_eur(o.value), "b"),
                     ("\nVersand\t", "muted"), (f"GEL {gel_service_name(o.gel_service)}", "b"),
                     ("\nAvis\t", "muted"), ((GEL_AVIS[o.gel_avis] + (f" an {gel_avis_target(o)}" if o.gel_avis
-                                                                       else "")), "" if o.gel_avis else "muted")]
+                                                                       else "")), "" if o.gel_avis else "muted"),
+                    ("\nPaletten\t", "muted"), (gel_paletten_text(o.gel_paletten),
+                                                 "b" if o.gel_paletten else "muted")]
         else:
             ship = [("Pakete\t", "muted"), (f"{o.parcels} × {fmt_kg(o.weight)}", "b"),
                     (f"\n\t{src}", "warn" if o.needs_review else "muted"),
@@ -5711,6 +5726,7 @@ class App(tk.Tk):
             return
         o.carrier, o.gel_service, o.gel_colli = "gel", d.result["service"], d.result["colli"]
         o.gel_avis, o.phone, o.email = d.result["avis"], d.result["phone"], d.result["email"]
+        o.gel_paletten = d.result["paletten"]
         o.error = ""
         if o.status == "Fehler":
             o.status = "neu"
@@ -5722,7 +5738,7 @@ class App(tk.Tk):
     def unset_gel(self, o):
         if self.busy or o.done:
             return
-        o.carrier, o.gel_service, o.gel_colli, o.gel_avis = "", "", [], ""
+        o.carrier, o.gel_service, o.gel_colli, o.gel_avis, o.gel_paletten = "", "", [], "", 0
         self._after_change(str(self.orders.index(o)))
 
     def send_one(self, o):
@@ -5755,6 +5771,8 @@ class App(tk.Tk):
                                        + "\nAvis: " + "; ".join(f"{o.ref}: {GEL_AVIS[o.gel_avis]}"
                                                                 + (f" an {gel_avis_target(o)}" if o.gel_avis else "")
                                                                 for o in gel_sel[:5])
+                                       + "".join(f"\nPalettentausch {o.ref}: {gel_paletten_text(o.gel_paletten)}"
+                                                 for o in gel_sel if o.gel_paletten)
                                        + "\n\nDie Sendung ist kostenpflichtig, das Etikett wird gleich geladen."):
                 return
             self.busy = True
@@ -5893,7 +5911,9 @@ class App(tk.Tk):
                         o.tracking, o.parcel_id = ", ".join(tracks), ", ".join(ids)
                         if tracks:
                             append_log(o, f"GEL-Sendung angelegt ({gel_service_name(o.gel_service)}, "
-                                          f"{len(o.gel_colli)} Colli, {GEL_AVIS[o.gel_avis]})" if isinstance(sc, GEL)
+                                          f"{len(o.gel_colli)} Colli, {GEL_AVIS[o.gel_avis]}"
+                                          + (f", {gel_paletten_text(o.gel_paletten)}" if o.gel_paletten else "")
+                                          + ")" if isinstance(sc, GEL)
                                        else f"Label erstellt ({len(tracks)} von {o.parcels} Paketen)")
                     o.status = "Label erstellt"
                     if not isinstance(sc, GEL):
@@ -7723,8 +7743,10 @@ class GelDialog(tk.Toplevel):
         else:  # Vorschlag: E-Mail-Avis, sonst SMS, sonst keins
             avis = "mail" if EMAIL_RX.match(o.email or "") else "sms" if gel_phone(o.phone, o.country) else ""
         self.avis = tk.StringVar(value=avis)
+        paletten = int(o.gel_paletten or 0) if o.carrier == "gel" else 0
         rows = [("service", "Leistung", None), ("n", "Anzahl Colli", n), ("kg", "Gewicht je Colli (kg)", kg),
                 ("l", "Länge (cm)", ln), ("b", "Breite (cm)", br), ("h", "Höhe (cm)", ht),
+                ("fp", "Europaletten-Tausch (Anzahl)", paletten),
                 ("avis", "Avis", None), ("phone", "Telefon (für SMS)", o.phone), ("email", "E-Mail", o.email)]
         for r, (k, label, v) in enumerate(rows, 1):
             ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=3)
@@ -7739,12 +7761,13 @@ class GelDialog(tk.Toplevel):
                     ttk.Radiobutton(box, text=GEL_AVIS[val], value=val, variable=self.avis).pack(side="left",
                                                                                                 padx=(0, 10))
                 continue
-            self.vars[k] = tk.StringVar(value=str(v or ""))
+            self.vars[k] = tk.StringVar(value=str(v) if k == "fp" else str(v or ""))
             e = ttk.Entry(f, textvariable=self.vars[k], width=10 if k not in ("phone", "email") else 34)
             e.grid(row=r, column=1, sticky="w", padx=(10, 0), pady=3)
             if k == "n":
                 e.focus_set()
         ttk.Label(f, text="Alle Colli gleich. SMS-/E-Mail-Avis: GEL kündigt die Zustellung beim Empfänger an.\n"
+                          "Europaletten-Tausch: so viele leere Europaletten bringt GEL mit (0 = kein Tausch).\n"
                           "Absender ist die Adresse zur GEL-Kundennummer.\n"
                           "Nach dem Anlegen wird das Etikett (A6, je Colli eine Seite) geladen und\n"
                           "die Sendungsnummer an Speed4Trade gemeldet.",
@@ -7773,6 +7796,11 @@ class GelDialog(tk.Toplevel):
                 messagebox.showerror(APP_NAME, f"{label}: bitte eine Zahl zwischen 1 und {hi}.", parent=self)
                 return
             vals[k] = max(1, -(-int(x * 100) // 100))  # ganze kg/cm, aufgerundet
+        fp = self.vars["fp"].get().strip() or "0"
+        if not fp.isdigit() or int(fp) > GEL_PALETTEN_MAX:
+            messagebox.showerror(APP_NAME, f"Europaletten-Tausch: bitte eine ganze Zahl von 0 bis {GEL_PALETTEN_MAX}.",
+                                 parent=self)
+            return
         code = self.service.get().rsplit("(", 1)[-1].rstrip(")")
         phone, email, avis = self.vars["phone"].get().strip(), self.vars["email"].get().strip(), self.avis.get()
         if email and not EMAIL_RX.match(email):
@@ -7789,6 +7817,7 @@ class GelDialog(tk.Toplevel):
                                                  "dann nicht an.\n\nTrotzdem SMS-Avis verwenden?", parent=self):
                 return
         self.result = {"service": code, "send": send, "avis": avis, "phone": phone, "email": email,
+                       "paletten": int(fp),
                        "colli": [[vals["kg"], vals["l"], vals["b"], vals["h"]] for _ in range(vals["n"])]}
         self.destroy()
 
